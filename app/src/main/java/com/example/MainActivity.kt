@@ -84,11 +84,21 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleBridgeIntent(intent)
+        handleNotificationDeepLink(intent)
     }
 
     private fun handleBridgeIntent(intent: Intent?) {
+        handleNotificationDeepLink(intent)
         TermuxBridge.extractIntentPayload(intent)?.let { payload ->
             TermuxBridgeBus.emitIncoming(payload)
+        }
+    }
+
+    private fun handleNotificationDeepLink(intent: Intent?) {
+        if (intent?.getStringExtra(com.example.network.NetworkAlertNotifier.EXTRA_OPEN_TAB) ==
+            com.example.network.NetworkAlertNotifier.TAB_SECURITY
+        ) {
+            viewModel.selectTab(com.example.model.VisualizationTab.SECURITY)
         }
     }
 }

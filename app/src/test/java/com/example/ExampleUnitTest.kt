@@ -1093,4 +1093,45 @@ class ExampleUnitTest {
         assertTrue(latest.message.contains("[REDACTED]"))
         assertTrue(!latest.message.contains("abc.def.ghi"))
     }
+
+    @Test
+    fun intrusionDetectionEngine_parsesArpDetectsSpoofingAndBuildsAttackPath() {
+        val sampleArp = """
+            IP address       HW type     Flags       HW address            Mask     Device
+            192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:01     *        wlan0
+            192.168.1.50     0x1         0x2         aa:bb:cc:dd:ee:01     *        wlan0
+            192.168.1.88     0x1         0x0         00:00:00:00:00:00     *        wlan0
+        """.trimIndent()
+        val parsed = com.example.network.IntrusionDetectionEngine.parseArpContent(sampleArp)
+        assertEquals(2, parsed.size)
+
+        val dupes = com.example.network.IntrusionDetectionEngine.detectDuplicateMacGroups(parsed)
+        assertEquals(1, dupes.size)
+        assertEquals(listOf("192.168.1.1", "192.168.1.50"), dupes["AA:BB:CC:DD:EE:01"])
+
+        val sampleTcp = """
+              sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+               0: 0F01A8C0:C123 08080808:01BB 01 00000000:00000000 00:00000000 00000000 10123 0 12345
+               1: 0F01A8C0:C124 08080808:01BB 03 00000000:00000000 00:00000000 00000000 10123 0 12346
+        """.trimIndent()
+        val tcpSnap = com.example.network.IntrusionDetectionEngine.parseProcNetTcpContent(sampleTcp)
+        assertTrue(tcpSnap.readable)
+        assertEquals(1, tcpSnap.establishedCount)
+        assertEquals(1, tcpSnap.synRecvCount)
+        assertEquals(2, tcpSnap.foreignIps["8.8.8.8"])
+
+        val path = com.example.network.IntrusionDetectionEngine.buildAttackPath(
+            attackerIp = "192.168.1.50",
+            attackerMac = "AA:BB:CC:DD:EE:01",
+            gatewayIp = "192.168.1.1",
+            gatewayMac = "AA:BB:CC:DD:EE:01",
+            localIp = "192.168.1.15",
+            localIface = "wlan0"
+        )
+        assertEquals(3, path.size)
+        assertEquals("SRC_ATK", path.first().roleCode)
+        assertEquals("192.168.1.50", path.first().ip)
+        assertEquals("RTR_GW", path[1].roleCode)
+        assertEquals("DST_DEV", path.last().roleCode)
+    }
 }

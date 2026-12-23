@@ -221,7 +221,8 @@ data class TraceSessionState(
     val securityOccurrences: List<com.example.data.SecurityOccurrenceEntity> = emptyList(),
     val savedReports: List<com.example.data.SavedReportEntity> = emptyList(),
     val isExportingReport: Boolean = false,
-    val lastReportStatus: String? = null
+    val lastReportStatus: String? = null,
+    val intrusionMonitorState: IntrusionMonitorState = IntrusionMonitorState()
 ) {
     val effectiveDestinationServiceName: String
         get() = if (!autoDetectServiceName && customDestinationServiceName.isNotBlank()) {

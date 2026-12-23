@@ -72,6 +72,10 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
     private val preferencesRepository by lazy { PreferencesRepository(appContext) }
     private val netToolsEngine by lazy { NetToolsEngine(appContext) }
     private val reportExportEngine by lazy { ReportExportEngine(appContext) }
+    private val intrusionEngine by lazy { com.example.network.IntrusionDetectionEngine(appContext) }
+    private val alertNotifier by lazy { com.example.network.NetworkAlertNotifier(appContext) }
+    private val notifiedAlertIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private var intrusionScanJob: Job? = null
     val tileManager by lazy { MapTileManager() }
 
     val presets = listOf(
@@ -378,6 +382,11 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
                                     isScanningSecurity = false
                                 )
                             }
+                        }
+                        if (!_uiState.value.intrusionMonitorState.isScanning &&
+                            _uiState.value.appPreferences.networkAlertsEnabled
+                        ) {
+                            runIntrusionScan()
                         }
                     }
                     delay(5500L)
@@ -1681,5 +1690,183 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearDiagnosticLogs() {
         DiagnosticLogger.clear()
+    }
+
+    // 5. Intrusion Detection, LAN Monitoring & Alert Notifications
+    fun toggleNetworkAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setNetworkAlertsEnabled(enabled) }
+        if (!enabled) {
+            intrusionScanJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    intrusionMonitorState = it.intrusionMonitorState.copy(
+                        isScanning = false,
+                        statusMessage = "Avisos desativados pelo usuário."
+                    )
+                )
+            }
+        } else {
+            runIntrusionScan()
+        }
+    }
+
+    fun toggleNotifyNewDevices(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setNotifyNewDevices(enabled) }
+    }
+
+    fun toggleNotifyUnauthorizedRouter(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setNotifyUnauthorizedRouter(enabled) }
+    }
+
+    fun toggleNotifyCyberAttacks(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setNotifyCyberAttacks(enabled) }
+    }
+
+    fun sendTestSecurityNotification() {
+        val posted = alertNotifier.postDeliveryTestNotification()
+        _uiState.update {
+            it.copy(
+                intrusionMonitorState = it.intrusionMonitorState.copy(
+                    statusMessage = if (posted) {
+                        "Notificação de teste enviada ao sistema."
+                    } else {
+                        "Permissão de notificações não concedida nas configurações do Android."
+                    }
+                )
+            )
+        }
+    }
+
+    fun toggleTrustLanDevice(device: com.example.model.DiscoveredLanDevice) {
+        viewModelScope.launch {
+            val current = _uiState.value.appPreferences.trustedDeviceKeys.toMutableSet()
+            val key = device.trustKey
+            val nowTrusted = if (current.contains(key) || current.contains(device.ip)) {
+                current.remove(key)
+                current.remove(device.ip)
+                false
+            } else {
+                current.add(key)
+                true
+            }
+            preferencesRepository.setTrustedDeviceKeys(current)
+            _uiState.update { st ->
+                val updatedDevices = st.intrusionMonitorState.discoveredDevices.map { d ->
+                    if (d.ip == device.ip) d.copy(isTrusted = nowTrusted) else d
+                }
+                val updatedAlerts = if (nowTrusted) {
+                    st.intrusionMonitorState.alerts.filterNot {
+                        it.category == com.example.model.NetworkAlertCategory.NEW_DEVICE && it.attackerIp == device.ip
+                    }
+                } else {
+                    st.intrusionMonitorState.alerts
+                }
+                st.copy(
+                    intrusionMonitorState = st.intrusionMonitorState.copy(
+                        discoveredDevices = updatedDevices,
+                        alerts = updatedAlerts
+                    )
+                )
+            }
+        }
+    }
+
+    fun resetGatewayBaseline() {
+        viewModelScope.launch {
+            val currentGwMac = _uiState.value.intrusionMonitorState.discoveredDevices
+                .firstOrNull { it.isGateway && it.mac.contains(":") }?.mac.orEmpty()
+            preferencesRepository.setGatewayBaselineMac(currentGwMac)
+            _uiState.update {
+                it.copy(
+                    intrusionMonitorState = it.intrusionMonitorState.copy(
+                        statusMessage = if (currentGwMac.isNotBlank()) {
+                            "Baseline do roteador atualizado para $currentGwMac."
+                        } else {
+                            "Baseline do roteador limpo."
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    fun runIntrusionScan() {
+        if (_uiState.value.intrusionMonitorState.isScanning) return
+        intrusionScanJob?.cancel()
+        val snapshot = _uiState.value
+        val prefs = snapshot.appPreferences
+        _uiState.update {
+            it.copy(
+                intrusionMonitorState = it.intrusionMonitorState.copy(
+                    isScanning = true,
+                    statusMessage = "Verificando roteador, tabela ARP/vizinhos e dispositivos LAN..."
+                )
+            )
+        }
+        intrusionScanJob = viewModelScope.launch {
+            try {
+                val result = intrusionEngine.scanNetworkForIntrusions(
+                    telemetry = snapshot.telemetry,
+                    trustedKeys = prefs.trustedDeviceKeys,
+                    gatewayBaselineMac = prefs.gatewayBaselineMac,
+                    enableNewDeviceAlerts = prefs.notifyNewDevices,
+                    enableRouterAlerts = prefs.notifyUnauthorizedRouter,
+                    enableAttackAlerts = prefs.notifyCyberAttacks
+                )
+                // Save initial gateway MAC baseline automatically if not set yet
+                if (prefs.gatewayBaselineMac.isBlank() && result.detectedGatewayMac.isNotBlank()) {
+                    preferencesRepository.setGatewayBaselineMac(result.detectedGatewayMac)
+                }
+
+                _uiState.update {
+                    it.copy(
+                        intrusionMonitorState = it.intrusionMonitorState.copy(
+                            isScanning = false,
+                            lastScanLabel = result.scannedAtLabel,
+                            arpReadable = result.arpReadable,
+                            arpRestrictionNote = result.arpRestrictionNote,
+                            discoveredDevices = result.devices,
+                            alerts = result.alerts,
+                            statusMessage = result.statusMessage
+                        )
+                    )
+                }
+
+                // Dispatch real system notifications only when master alerts enabled & deduplicated
+                if (_uiState.value.appPreferences.networkAlertsEnabled && result.alerts.isNotEmpty()) {
+                    val freshAlerts = result.alerts.filter { notifiedAlertIds.add(it.id) }
+                    freshAlerts.take(3).forEach { alert ->
+                        alertNotifier.postSecurityAlert(alert)
+                    }
+                    if (_uiState.value.appPreferences.autoSaveSecurityOccurrences && freshAlerts.isNotEmpty()) {
+                        val entities = freshAlerts.map { a ->
+                            SecurityOccurrenceEntity(
+                                targetHost = a.attackerIp,
+                                title = a.title,
+                                severityLabel = a.severity.label,
+                                directionLabel = a.category.label,
+                                layerLabel = "Rede Local / IDS",
+                                evidence = "Horário: ${a.detectedAtLabel} • IP: ${a.attackerIp} • MAC: ${a.attackerMac} • ${a.evidence}",
+                                mitigation = a.recommendation,
+                                riskScore = if (a.severity == com.example.model.SecuritySeverity.CRITICAL) 95 else 72
+                            )
+                        }
+                        viewModelScope.launch(Dispatchers.IO) {
+                            securityOccurrenceRepository.record(entities)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                DiagnosticLogger.error("IDS", "Erro na verificação de intrusão", e)
+                _uiState.update {
+                    it.copy(
+                        intrusionMonitorState = it.intrusionMonitorState.copy(
+                            isScanning = false,
+                            statusMessage = "Erro ao verificar rede: ${e.message ?: "tente novamente"}"
+                        )
+                    )
+                }
+            }
+        }
     }
 }

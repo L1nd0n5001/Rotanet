@@ -402,7 +402,15 @@ fun MainScreen(viewModel: TraceViewModel) {
                                         viewModel.selectProtocolFilter(ProtocolFilter.ALL)
                                         viewModel.selectTab(VisualizationTab.PACKET_TRACER)
                                         viewModel.selectHop(hopIdx)
-                                    }
+                                    },
+                                    onToggleMasterAlerts = viewModel::toggleNetworkAlertsEnabled,
+                                    onToggleNewDevices = viewModel::toggleNotifyNewDevices,
+                                    onToggleRouterAccess = viewModel::toggleNotifyUnauthorizedRouter,
+                                    onToggleCyberAttacks = viewModel::toggleNotifyCyberAttacks,
+                                    onRunIntrusionScan = viewModel::runIntrusionScan,
+                                    onSendTestNotification = viewModel::sendTestSecurityNotification,
+                                    onToggleTrustDevice = viewModel::toggleTrustLanDevice,
+                                    onResetGatewayBaseline = viewModel::resetGatewayBaseline
                                 )
                             }
 

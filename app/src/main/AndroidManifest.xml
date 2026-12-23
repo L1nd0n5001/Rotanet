@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
+    <!-- Runtime notification permission (Android 13+) for intrusion & cyber-attack alerts -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Termux RUN_COMMAND IPC permission for bidirectional terminal bridge -->
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
