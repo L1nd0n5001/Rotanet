@@ -1,5 +1,5 @@
 {
-  "name": "RotaNet 3D",
+  "name": "Rotanet",
   "description": "Visualizador educacional em tempo real de rotas de rede em 3D, protocolos (DNS, TCP, TLS, HTTP, ICMP) e pacotes para aulas de redes.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

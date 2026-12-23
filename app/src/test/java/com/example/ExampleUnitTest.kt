@@ -1057,4 +1057,40 @@ class ExampleUnitTest {
         assertTrue(!ispSub.contains("Casa-5G"))
         assertTrue(!cgnatSub.contains("Casa-5G"))
     }
+
+    @Test
+    fun subnetCalculator_computesIpv4AndIpv6Accurately() {
+        val v4 = com.example.network.SubnetCalculatorEngine.calculateIpv4Subnet("192.168.1.25/24").getOrThrow()
+        assertEquals("255.255.255.0", v4.subnetMask)
+        assertEquals("0.0.0.255", v4.wildcardMask)
+        assertEquals("192.168.1.0", v4.networkAddress)
+        assertEquals("192.168.1.255", v4.broadcastAddress)
+        assertEquals("192.168.1.1", v4.firstUsableHost)
+        assertEquals("192.168.1.254", v4.lastUsableHost)
+        assertEquals(254L, v4.usableHosts)
+
+        val dotted = com.example.network.SubnetCalculatorEngine.calculateIpv4Subnet("10.10.20.5/255.255.255.240").getOrThrow()
+        assertEquals(28, dotted.prefixLength)
+        assertEquals("10.10.20.0", dotted.networkAddress)
+        assertEquals("10.10.20.15", dotted.broadcastAddress)
+        assertEquals(14L, dotted.usableHosts)
+
+        val v6 = com.example.network.SubnetCalculatorEngine.analyzeIpv6("2804:14c:100::1/64").getOrThrow()
+        assertEquals("2804:014c:0100:0000:0000:0000:0000:0001", v6.expanded)
+        assertEquals("2804:14c:100::1", v6.compressed)
+        assertTrue(v6.addressType.contains("Global Unicast"))
+
+        val bad = com.example.network.SubnetCalculatorEngine.calculateIpv4Subnet("999.1.1.1/24")
+        assertTrue(bad.isFailure)
+    }
+
+    @Test
+    fun diagnosticLogger_redactsSensitiveTokens() {
+        com.example.core.DiagnosticLogger.clear()
+        com.example.core.DiagnosticLogger.info("AUTH", "Request token=supersecret123 Bearer abc.def.ghi")
+        val latest = com.example.core.DiagnosticLogger.entries.value.first()
+        assertTrue(!latest.message.contains("supersecret123"))
+        assertTrue(latest.message.contains("[REDACTED]"))
+        assertTrue(!latest.message.contains("abc.def.ghi"))
+    }
 }

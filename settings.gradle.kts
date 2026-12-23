@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RotaNet 3D"
+rootProject.name = "Rotanet"
 
 include(":app")

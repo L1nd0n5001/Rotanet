@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,6 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Dns
@@ -38,17 +42,20 @@ import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,6 +70,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,11 +79,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.BaselineDeltaStatus
@@ -88,6 +100,7 @@ import com.example.model.TraceHop
 import com.example.model.TraceSessionState
 import com.example.model.VisualizationTab
 import com.example.network.MapTileManager
+import com.example.network.SystemHealthReader
 import com.example.ui.theme.AmberPacket
 import com.example.ui.theme.CardBorderBlue
 import com.example.ui.theme.CyberCyan
@@ -101,6 +114,8 @@ import com.example.ui.theme.IndigoNode
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.MidnightSurface
 import com.example.ui.theme.MutedSteel
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -119,104 +134,273 @@ fun HomeTraceDashboard(
     modifier: Modifier = Modifier
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
-    val hairline = IceWhite.copy(alpha = 0.08f)
-
-    LazyColumn(
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = modifier
-            .fillMaxSize()
-            .drawBehind {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(CyberCyan.copy(alpha = 0.09f), Color.Transparent),
-                        center = Offset(size.width * 0.18f, size.height * 0.04f),
-                        radius = size.width * 0.80f
-                    )
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(IndigoNode.copy(alpha = 0.07f), Color.Transparent),
-                        center = Offset(size.width * 0.88f, size.height * 0.14f),
-                        radius = size.width * 0.65f
-                    )
-                )
-            }
-            .testTag("home_trace_dashboard")
+    val context = LocalContext.current
+    val hairline = CardBorderBlue.copy(alpha = 0.85f)
+    val health = remember(
+        state.visibleHops,
+        state.securityAudit,
+        state.telemetry,
+        state.wifiReport,
+        state.netToolsState.dhcpResult,
+        state.isTracing
     ) {
-        // 1. Clean Borderless Top Header
-        item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 2.dp)
-            ) {
+        SystemHealthReader.capture(context, state)
+    }
+    val clockLabel = remember(state.isTracing, state.hops.size, state.securityAudit?.scannedAtEpochMs) {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+    }
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 680.dp
+
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(DeepSpaceNavy)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(CyberCyan.copy(alpha = 0.11f), Color.Transparent),
+                            center = Offset(size.width * 0.22f, size.height * 0.02f),
+                            radius = size.width * 0.72f
+                        )
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(EmeraldLive.copy(alpha = 0.05f), Color.Transparent),
+                            center = Offset(size.width * 0.85f, size.height * 0.18f),
+                            radius = size.width * 0.55f
+                        )
+                    )
+                }
+                .testTag("home_trace_dashboard")
+        ) {
+            // 1. NOC Overview Header (matched to reference screenshot)
+            item {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    RotaNetBrandEmblem(size = 36.dp)
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "RotaNet 3D",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontSize = 20.sp,
-                            color = IceWhite
-                        )
-                        val connSummary = buildString {
-                            append(state.telemetry.connectionType)
-                            if (state.telemetry.localIp.isNotBlank()) {
-                                append(" • ")
-                                append(state.telemetry.localIp)
-                            }
-                        }
-                        Text(
-                            text = connSummary,
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 10.5.sp,
-                            color = MutedSteel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                val permGranted = state.telemetry.locationPermissionGranted
-                val gpsAccent = if (permGranted) EmeraldLive else AmberPacket
-                Surface(
-                    color = gpsAccent.copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onRequestPermission)
-                        .testTag("permission_status_pill")
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            imageVector = if (permGranted) Icons.Rounded.LocationOn else Icons.Rounded.LocationOff,
-                            contentDescription = "Status da permissão de localização",
-                            tint = gpsAccent,
-                            modifier = Modifier.size(14.dp)
+                        RotaNetBrandEmblem(size = 34.dp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "— NOC // TELEMETRIA DE REDE",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 8.sp,
+                                letterSpacing = 0.9.sp,
+                                color = CyberCyan.copy(alpha = 0.9f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(color = IceWhite, fontWeight = FontWeight.ExtraBold)) {
+                                        append("Rota")
+                                    }
+                                    withStyle(SpanStyle(color = CyberCyan, fontWeight = FontWeight.ExtraBold)) {
+                                        append("net")
+                                    }
+                                },
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 19.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            color = MidnightSurface,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.9.dp, EmeraldLive.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (state.isTracing) AmberPacket else EmeraldLive)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (isWide) "LIVE $clockLabel" else clockLabel,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = EmeraldLive
+                                )
+                            }
+                        }
+
+                        val permGranted = state.telemetry.locationPermissionGranted
+                        val gpsAccent = if (permGranted) EmeraldLive else AmberPacket
+                        Surface(
+                            color = MidnightSurface,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.8.dp, gpsAccent.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onRequestPermission)
+                                .testTag("permission_status_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (permGranted) Icons.Rounded.LocationOn else Icons.Rounded.LocationOff,
+                                    contentDescription = "Permissão de localização",
+                                    tint = gpsAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "GPS",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = gpsAccent
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1b. KPI Status Strip (6 sharp NOC telemetry counters)
+            item {
+                val kpiItems = listOf(
+                    Triple("NÓS ATIVOS", "${health.nodesUpCount}", Triple("/${health.nodesTotalCount}", Icons.Rounded.CheckCircle, EmeraldLive)),
+                    Triple("SEM RESPOSTA", "${state.visibleHops.count { it.rttMs == null && !it.isOrigin }}", Triple("", Icons.Rounded.Cancel, ElectricCoral)),
+                    Triple("ESTIMADOS", "${health.nodesDegradedCount}", Triple("/${health.nodesTotalCount}", Icons.Rounded.WarningAmber, AmberPacket)),
+                    Triple("ALERTAS", "${health.activeAlertCount}", Triple("", Icons.Rounded.Notifications, AmberPacket)),
+                    Triple("CRÍTICOS", "${health.criticalAlertCount}", Triple("", Icons.Rounded.Bolt, ElectricCoral)),
+                    Triple("HISTÓRICO", "${state.traceHistory.size}", Triple("", Icons.Rounded.ShowChart, CyberCyan))
+                )
+                if (isWide) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        kpiItems.forEachIndexed { idx, (label, metricValue, meta) ->
+                            val onTap: (() -> Unit) = when (idx) {
+                                0, 1, 2 -> ({ onNavigateTab(VisualizationTab.PACKET_TRACER) })
+                                3, 4 -> ({ onNavigateTab(VisualizationTab.SECURITY) })
+                                else -> ({ onNavigateTab(VisualizationTab.HISTORY_BASELINE) })
+                            }
+                            NocKpiTile(
+                                label = label,
+                                value = metricValue,
+                                suffix = meta.first,
+                                icon = meta.second,
+                                accent = meta.third,
+                                onClick = onTap,
+                                modifier = Modifier.weight(1f),
+                                testTag = "noc_kpi_$idx"
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        kpiItems.forEachIndexed { idx, (label, metricValue, meta) ->
+                            val onTap: (() -> Unit) = when (idx) {
+                                0, 1, 2 -> ({ onNavigateTab(VisualizationTab.PACKET_TRACER) })
+                                3, 4 -> ({ onNavigateTab(VisualizationTab.SECURITY) })
+                                else -> ({ onNavigateTab(VisualizationTab.HISTORY_BASELINE) })
+                            }
+                            NocKpiTile(
+                                label = label,
+                                value = metricValue,
+                                suffix = meta.first,
+                                icon = meta.second,
+                                accent = meta.third,
+                                onClick = onTap,
+                                modifier = Modifier.width(108.dp),
+                                testTag = "noc_kpi_$idx"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1c. Centerpiece Radial Health Gauges + Diagnostic Forecast Panel
+            item {
+                NocHealthGaugesPanel(
+                    health = health,
+                    isWide = isWide,
+                    onOpenReports = { onNavigateTab(VisualizationTab.REPORTS) },
+                    onOpenSecurity = { onNavigateTab(VisualizationTab.SECURITY) }
+                )
+            }
+
+            // 1d. Split Infrastructure Inventory + Live Topo-Map Preview
+            item {
+                if (isWide) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        NocInventoryCard(
+                            hops = state.visibleHops,
+                            deviceDisplayName = state.deviceDisplayName,
+                            destinationServiceName = state.effectiveDestinationServiceName,
+                            gatewayIp = state.telemetry.gatewayIp,
+                            onOpenTopology = { onNavigateTab(VisualizationTab.PACKET_TRACER) },
+                            onOpenNetTools = { onNavigateTab(VisualizationTab.NET_TOOLS) },
+                            modifier = Modifier.weight(0.58f)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (permGranted) "GPS" else "GPS Off",
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = gpsAccent
+                        NocMiniTopoMapCard(
+                            hops = state.visibleHops,
+                            isTracing = state.isTracing,
+                            localIp = state.telemetry.localIp,
+                            gatewayIp = state.telemetry.gatewayIp,
+                            targetInput = state.targetInput,
+                            onOpenFullTopology = { onNavigateTab(VisualizationTab.PACKET_TRACER) },
+                            modifier = Modifier.weight(0.42f)
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NocMiniTopoMapCard(
+                            hops = state.visibleHops,
+                            isTracing = state.isTracing,
+                            localIp = state.telemetry.localIp,
+                            gatewayIp = state.telemetry.gatewayIp,
+                            targetInput = state.targetInput,
+                            onOpenFullTopology = { onNavigateTab(VisualizationTab.PACKET_TRACER) }
+                        )
+                        NocInventoryCard(
+                            hops = state.visibleHops,
+                            deviceDisplayName = state.deviceDisplayName,
+                            destinationServiceName = state.effectiveDestinationServiceName,
+                            gatewayIp = state.telemetry.gatewayIp,
+                            onOpenTopology = { onNavigateTab(VisualizationTab.PACKET_TRACER) },
+                            onOpenNetTools = { onNavigateTab(VisualizationTab.NET_TOOLS) }
                         )
                     }
                 }
             }
-        }
 
         // 2. Floating Spotlight Search Card
         item {
@@ -665,6 +849,29 @@ fun HomeTraceDashboard(
             )
         }
 
+        item {
+            BentoTileRow(
+                left = BentoTileData(
+                    title = "NetTools Pro",
+                    subtitle = "CIDR, WHOIS, MTU & TCP",
+                    badgeText = "5 Tools",
+                    icon = Icons.Rounded.Tune,
+                    accent = IndigoNode,
+                    onClick = { onNavigateTab(VisualizationTab.NET_TOOLS) },
+                    testTag = "dash_card_net_tools"
+                ),
+                right = BentoTileData(
+                    title = "Relatórios & Tema",
+                    subtitle = "PDF, CSV, JSON & Logs",
+                    badgeText = if (state.savedReports.isNotEmpty()) "${state.savedReports.size} arq." else "Exportar",
+                    icon = Icons.Rounded.VerifiedUser,
+                    accent = AmberPacket,
+                    onClick = { onNavigateTab(VisualizationTab.REPORTS) },
+                    testTag = "dash_card_reports"
+                )
+            )
+        }
+
         // 5. Visualização & Protocolos
         item {
             SectionCategoryHeader(title = "TOPOLOGIA, MAPAS & PROTOCOLOS")
@@ -861,6 +1068,7 @@ fun HomeTraceDashboard(
                 }
             }
         }
+    }
     }
 }
 

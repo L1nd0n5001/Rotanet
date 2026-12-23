@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">RotaNet 3D</string>
+    <string name="app_name">Rotanet</string>
     <string name="app_subtitle">Laboratório Interativo de Redes</string>
     <string name="input_hint">Digite um IP ou URL (ex: 8.8.8.8 ou https://google.com)</string>
     <string name="btn_trace">Rastrear</string>

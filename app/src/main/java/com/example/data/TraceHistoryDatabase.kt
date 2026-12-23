@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "trace_history")
@@ -29,6 +31,31 @@ data class TraceHistoryEntity(
     val asnPathSummary: String,
     val hopIpsCsv: String,
     val isPinnedBaseline: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "security_occurrences")
+data class SecurityOccurrenceEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val targetHost: String,
+    val title: String,
+    val severityLabel: String,
+    val directionLabel: String,
+    val layerLabel: String,
+    val evidence: String,
+    val mitigation: String,
+    val riskScore: Int,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "saved_reports")
+data class SavedReportEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val fileName: String,
+    val absolutePath: String,
+    val formatLabel: String,
+    val targetHost: String,
+    val sizeBytes: Long,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -59,13 +86,81 @@ interface TraceHistoryDao {
     suspend fun clearAll()
 }
 
-@Database(entities = [TraceHistoryEntity::class], version = 1, exportSchema = false)
+@Dao
+interface SecurityOccurrenceDao {
+    @Query("SELECT * FROM security_occurrences ORDER BY timestampMs DESC LIMIT 80")
+    fun observeAll(): Flow<List<SecurityOccurrenceEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(items: List<SecurityOccurrenceEntity>)
+
+    @Query("DELETE FROM security_occurrences")
+    suspend fun clearAll()
+}
+
+@Dao
+interface SavedReportDao {
+    @Query("SELECT * FROM saved_reports ORDER BY timestampMs DESC LIMIT 40")
+    fun observeAll(): Flow<List<SavedReportEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(report: SavedReportEntity): Long
+
+    @Query("DELETE FROM saved_reports WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Database(
+    entities = [
+        TraceHistoryEntity::class,
+        SecurityOccurrenceEntity::class,
+        SavedReportEntity::class
+    ],
+    version = 2,
+    exportSchema = false
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun traceHistoryDao(): TraceHistoryDao
+    abstract fun securityOccurrenceDao(): SecurityOccurrenceDao
+    abstract fun savedReportDao(): SavedReportDao
 
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS security_occurrences (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        targetHost TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        severityLabel TEXT NOT NULL,
+                        directionLabel TEXT NOT NULL,
+                        layerLabel TEXT NOT NULL,
+                        evidence TEXT NOT NULL,
+                        mitigation TEXT NOT NULL,
+                        riskScore INTEGER NOT NULL,
+                        timestampMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS saved_reports (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        fileName TEXT NOT NULL,
+                        absolutePath TEXT NOT NULL,
+                        formatLabel TEXT NOT NULL,
+                        targetHost TEXT NOT NULL,
+                        sizeBytes INTEGER NOT NULL,
+                        timestampMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -73,7 +168,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "rotanet_diagnostics.db"
-                ).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
             }
         }
     }
@@ -97,4 +192,18 @@ class TraceHistoryRepository(private val dao: TraceHistoryDao) {
     suspend fun deleteSnapshot(id: Long) = dao.deleteById(id)
 
     suspend fun clearHistory() = dao.clearAll()
+}
+
+class SecurityOccurrenceRepository(private val dao: SecurityOccurrenceDao) {
+    val allOccurrences: Flow<List<SecurityOccurrenceEntity>> = dao.observeAll()
+    suspend fun record(items: List<SecurityOccurrenceEntity>) {
+        if (items.isNotEmpty()) dao.insertAll(items)
+    }
+    suspend fun clearAll() = dao.clearAll()
+}
+
+class SavedReportRepository(private val dao: SavedReportDao) {
+    val allReports: Flow<List<SavedReportEntity>> = dao.observeAll()
+    suspend fun record(entity: SavedReportEntity): Long = dao.insert(entity)
+    suspend fun delete(id: Long) = dao.deleteById(id)
 }

@@ -7,6 +7,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.network.TermuxBridge
 import com.example.network.TermuxBridgeBus
 import com.example.ui.screens.MainScreen
@@ -24,7 +25,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            RotaNetTheme {
+            val state = viewModel.uiState.collectAsStateWithLifecycle()
+            RotaNetTheme(themeMode = state.value.appPreferences.themeMode) {
                 MainScreen(viewModel = viewModel)
             }
         }

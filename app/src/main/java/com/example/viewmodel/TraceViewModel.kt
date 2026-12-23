@@ -3,7 +3,14 @@ package com.example.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.DiagnosticLogger
 import com.example.data.AppDatabase
+import com.example.data.AppThemeMode
+import com.example.data.PreferencesRepository
+import com.example.data.SavedReportEntity
+import com.example.data.SavedReportRepository
+import com.example.data.SecurityOccurrenceEntity
+import com.example.data.SecurityOccurrenceRepository
 import com.example.data.TraceHistoryEntity
 import com.example.data.TraceHistoryRepository
 import com.example.model.DetailsSubTab
@@ -32,6 +39,11 @@ import com.example.network.TermuxBridge
 import com.example.network.TermuxBridgeBus
 import com.example.network.TermuxIncomingPayload
 import com.example.network.TraceEvent
+import com.example.model.NetToolSection
+import com.example.model.ReportFormat
+import com.example.network.NetToolsEngine
+import com.example.network.ReportExportEngine
+import com.example.network.SubnetCalculatorEngine
 import com.example.network.WifiAnalyzerEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,9 +64,13 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
     private val wifiEngine = WifiAnalyzerEngine(application.applicationContext)
     private val latencyMonitorEngine = LiveLatencyMonitorEngine()
     private val advancedDnsEngine = AdvancedDnsDualStackEngine()
-    private val historyRepository = TraceHistoryRepository(
-        AppDatabase.getInstance(application.applicationContext).traceHistoryDao()
-    )
+    private val db = AppDatabase.getInstance(application.applicationContext)
+    private val historyRepository = TraceHistoryRepository(db.traceHistoryDao())
+    private val securityOccurrenceRepository = SecurityOccurrenceRepository(db.securityOccurrenceDao())
+    private val savedReportRepository = SavedReportRepository(db.savedReportDao())
+    private val preferencesRepository = PreferencesRepository(application.applicationContext)
+    private val netToolsEngine = NetToolsEngine(application.applicationContext)
+    private val reportExportEngine = ReportExportEngine(application.applicationContext)
     val tileManager = MapTileManager()
 
     val presets = listOf(
@@ -86,6 +102,8 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
         initTerminalEnvironment()
         observeTermuxBridgeEvents()
         observeTraceHistory()
+        observePreferencesAndStores()
+        calculateSubnetAndIpv6()
         startPacketAnimationLoop()
     }
 
@@ -227,6 +245,9 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
         if (tab == VisualizationTab.TERMINAL) {
             refreshTermuxCompatibility()
         }
+        if (tab == VisualizationTab.NET_TOOLS && _uiState.value.netToolsState.dhcpResult == null) {
+            refreshDhcpDiagnostics()
+        }
     }
 
     fun runWifiAnalysis() {
@@ -279,7 +300,26 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
                         isScanningSecurity = false
                     )
                 }
-            } catch (_: Exception) {
+                if (_uiState.value.appPreferences.autoSaveSecurityOccurrences && report.findings.isNotEmpty()) {
+                    val occurrences = report.findings.take(15).map { f ->
+                        SecurityOccurrenceEntity(
+                            targetHost = report.targetHost,
+                            title = f.title,
+                            severityLabel = f.severity.label,
+                            directionLabel = f.direction.label,
+                            layerLabel = f.affectedLayer.label,
+                            evidence = f.evidence,
+                            mitigation = f.mitigation,
+                            riskScore = report.riskScore
+                        )
+                    }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        securityOccurrenceRepository.record(occurrences)
+                    }
+                }
+                DiagnosticLogger.info("SECURITY", "Auditoria concluída: risco ${report.riskScore}/100, ${report.findings.size} achados")
+            } catch (e: Exception) {
+                DiagnosticLogger.error("SECURITY", "Erro na auditoria de segurança", e)
                 _uiState.update { it.copy(isScanningSecurity = false) }
             }
         }
@@ -1400,9 +1440,217 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
                         advancedDnsReport = report
                     )
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                DiagnosticLogger.error("DNS", "Falha na auditoria DNS/IPv6", e)
                 _uiState.update { it.copy(isRunningAdvancedDns = false) }
             }
         }
+    }
+
+    // 4. NetTools Pro, Reports, Security Occurrences & Preferences
+    private fun observePreferencesAndStores() {
+        viewModelScope.launch {
+            preferencesRepository.preferencesFlow.collect { prefs ->
+                _uiState.update { it.copy(appPreferences = prefs) }
+            }
+        }
+        viewModelScope.launch {
+            securityOccurrenceRepository.allOccurrences.collect { list ->
+                _uiState.update { it.copy(securityOccurrences = list) }
+            }
+        }
+        viewModelScope.launch {
+            savedReportRepository.allReports.collect { list ->
+                _uiState.update { it.copy(savedReports = list) }
+            }
+        }
+    }
+
+    fun selectNetToolSection(section: NetToolSection) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(activeSection = section)) }
+        if (section == NetToolSection.DHCP && _uiState.value.netToolsState.dhcpResult == null) {
+            refreshDhcpDiagnostics()
+        }
+    }
+
+    fun updateSubnetInput(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(subnetInput = value, subnetError = null)) }
+    }
+
+    fun updateIpv6Input(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(ipv6Input = value, subnetError = null)) }
+    }
+
+    fun calculateSubnetAndIpv6() {
+        val current = _uiState.value.netToolsState
+        val v4 = SubnetCalculatorEngine.calculateIpv4Subnet(current.subnetInput)
+        val v6 = if (current.ipv6Input.isNotBlank()) SubnetCalculatorEngine.analyzeIpv6(current.ipv6Input) else null
+        val err = v4.exceptionOrNull()?.message ?: v6?.exceptionOrNull()?.message
+        _uiState.update {
+            it.copy(
+                netToolsState = it.netToolsState.copy(
+                    subnetResult = v4.getOrNull(),
+                    ipv6Result = v6?.getOrNull(),
+                    subnetError = err
+                )
+            )
+        }
+    }
+
+    fun updateWhoisQuery(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(whoisQuery = value)) }
+    }
+
+    fun runWhoisLookup() {
+        if (!_uiState.value.appPreferences.externalLookupsConsent) {
+            _uiState.update {
+                it.copy(
+                    netToolsState = it.netToolsState.copy(
+                        whoisResult = com.example.model.WhoisRdapResult(
+                            query = it.netToolsState.whoisQuery.ifBlank { it.targetInput },
+                            source = "Privacidade",
+                            entityName = "Consulta bloqueada",
+                            handle = "",
+                            asn = "",
+                            country = "",
+                            registrar = "",
+                            statusList = emptyList(),
+                            abuseContact = "",
+                            nameservers = emptyList(),
+                            registrationDate = "",
+                            expirationDate = "",
+                            networkRange = "",
+                            rawExcerpt = "",
+                            fetchedAtLabel = "",
+                            errorMessage = "Consultas externas desativadas nas Preferências.",
+                            recommendation = "Ative 'Consultas externas (RDAP/Geo/DoH)' em Relatórios & Preferências."
+                        )
+                    )
+                )
+            }
+            return
+        }
+        val query = _uiState.value.netToolsState.whoisQuery.ifBlank { _uiState.value.targetInput }
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningWhois = true, whoisQuery = query)) }
+        viewModelScope.launch {
+            val result = netToolsEngine.runWhoisRdap(query)
+            _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningWhois = false, whoisResult = result)) }
+        }
+    }
+
+    fun updateMtuTarget(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(mtuTarget = value)) }
+    }
+
+    fun runMtuTest() {
+        val target = _uiState.value.netToolsState.mtuTarget.ifBlank { "1.1.1.1" }
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningMtu = true)) }
+        viewModelScope.launch {
+            val result = netToolsEngine.runMtuTest(target)
+            _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningMtu = false, mtuResult = result)) }
+        }
+    }
+
+    fun updateTcpTarget(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(tcpTarget = value)) }
+    }
+
+    fun updateTcpPorts(value: String) {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(tcpPortsInput = value)) }
+    }
+
+    fun runTcpDiagnostics() {
+        val nt = _uiState.value.netToolsState
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningTcp = true)) }
+        viewModelScope.launch {
+            val result = netToolsEngine.runTcpDiagnostics(nt.tcpTarget, nt.tcpPortsInput)
+            _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRunningTcp = false, tcpResult = result)) }
+        }
+    }
+
+    fun refreshDhcpDiagnostics() {
+        _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRefreshingDhcp = true)) }
+        viewModelScope.launch {
+            val result = netToolsEngine.readDhcpAndLinkDiagnostics()
+            _uiState.update { it.copy(netToolsState = it.netToolsState.copy(isRefreshingDhcp = false, dhcpResult = result)) }
+        }
+    }
+
+    fun exportReport(format: ReportFormat) {
+        if (_uiState.value.isExportingReport) return
+        val snapshot = _uiState.value
+        _uiState.update { it.copy(isExportingReport = true, lastReportStatus = "Gerando ${format.label}...") }
+        viewModelScope.launch {
+            val res = reportExportEngine.exportReport(snapshot, format, snapshot.appPreferences.includeLogsInReports)
+            res.onSuccess { summary ->
+                withContext(Dispatchers.IO) {
+                    savedReportRepository.record(
+                        SavedReportEntity(
+                            fileName = summary.fileName,
+                            absolutePath = summary.absolutePath,
+                            formatLabel = summary.format.label,
+                            targetHost = summary.targetHost,
+                            sizeBytes = summary.sizeBytes,
+                            timestampMs = summary.createdAtMs
+                        )
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isExportingReport = false,
+                        lastReportStatus = "Relatório ${format.label} salvo: ${summary.fileName}"
+                    )
+                }
+                reportExportEngine.shareReport(summary)
+            }.onFailure { err ->
+                DiagnosticLogger.error("REPORT", "Falha ao exportar relatório ${format.label}", err)
+                _uiState.update {
+                    it.copy(
+                        isExportingReport = false,
+                        lastReportStatus = "Erro ao exportar ${format.label}: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun shareSavedReport(entity: SavedReportEntity) {
+        val format = ReportFormat.entries.firstOrNull { it.label == entity.formatLabel } ?: ReportFormat.PDF
+        reportExportEngine.shareReport(
+            com.example.model.ExportedReportSummary(
+                fileName = entity.fileName,
+                absolutePath = entity.absolutePath,
+                format = format,
+                sizeBytes = entity.sizeBytes,
+                createdAtMs = entity.timestampMs,
+                targetHost = entity.targetHost
+            )
+        ).onFailure { err ->
+            _uiState.update { it.copy(lastReportStatus = "Arquivo não encontrado ou indisponível: ${err.message}") }
+        }
+    }
+
+    fun deleteSavedReport(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) { savedReportRepository.delete(id) }
+    }
+
+    fun clearSecurityOccurrences() {
+        viewModelScope.launch(Dispatchers.IO) { securityOccurrenceRepository.clearAll() }
+    }
+
+    fun changeThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch { preferencesRepository.setThemeMode(mode) }
+    }
+
+    fun toggleExternalLookupsConsent(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setExternalLookupsConsent(enabled) }
+    }
+
+    fun toggleIncludeLogsInReports(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setIncludeLogsInReports(enabled) }
+    }
+
+    fun clearDiagnosticLogs() {
+        DiagnosticLogger.clear()
     }
 }

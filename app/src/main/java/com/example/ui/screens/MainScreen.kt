@@ -94,10 +94,12 @@ import com.example.ui.components.HomeTraceDashboard
 import com.example.ui.components.HopDetailPanel
 import com.example.ui.components.LinuxTerminalDashboard
 import com.example.ui.components.LiveMonitorBufferbloatDashboard
+import com.example.ui.components.NetToolsDashboard
 import com.example.ui.components.PacketTracerCanvas
 import com.example.ui.components.PacketTracerEventPanel
 import com.example.ui.components.PduInspectorDialog
 import com.example.ui.components.ProtocolFilterPanel
+import com.example.ui.components.ReportsAndSettingsDashboard
 import com.example.ui.components.SecurityVulnerabilityDashboard
 import com.example.ui.components.SimulationDashboard
 import com.example.ui.components.WifiAnalyzerDashboard
@@ -209,7 +211,9 @@ fun MainScreen(viewModel: TraceViewModel) {
                         state.activeTab != VisualizationTab.WIFI_ANALYZER &&
                         state.activeTab != VisualizationTab.HISTORY_BASELINE &&
                         state.activeTab != VisualizationTab.LIVE_MONITOR &&
-                        state.activeTab != VisualizationTab.DNS_DUAL_STACK
+                        state.activeTab != VisualizationTab.DNS_DUAL_STACK &&
+                        state.activeTab != VisualizationTab.NET_TOOLS &&
+                        state.activeTab != VisualizationTab.REPORTS
                     ) {
                         CompactActiveTargetBar(
                             state = state,
@@ -466,6 +470,41 @@ fun MainScreen(viewModel: TraceViewModel) {
                                 DnsDualStackDashboard(
                                     state = state,
                                     onRunAudit = { viewModel.runAdvancedDnsAudit() },
+                                    onBackHome = { viewModel.selectTab(VisualizationTab.HOME) }
+                                )
+                            }
+
+                            VisualizationTab.NET_TOOLS -> {
+                                NetToolsDashboard(
+                                    netTools = state.netToolsState,
+                                    defaultTarget = state.targetInput,
+                                    onSelectSection = viewModel::selectNetToolSection,
+                                    onSubnetInputChange = viewModel::updateSubnetInput,
+                                    onIpv6InputChange = viewModel::updateIpv6Input,
+                                    onCalculateSubnet = viewModel::calculateSubnetAndIpv6,
+                                    onWhoisQueryChange = viewModel::updateWhoisQuery,
+                                    onRunWhois = viewModel::runWhoisLookup,
+                                    onMtuTargetChange = viewModel::updateMtuTarget,
+                                    onRunMtu = viewModel::runMtuTest,
+                                    onTcpTargetChange = viewModel::updateTcpTarget,
+                                    onTcpPortsChange = viewModel::updateTcpPorts,
+                                    onRunTcp = viewModel::runTcpDiagnostics,
+                                    onRefreshDhcp = viewModel::refreshDhcpDiagnostics,
+                                    onBackHome = { viewModel.selectTab(VisualizationTab.HOME) }
+                                )
+                            }
+
+                            VisualizationTab.REPORTS -> {
+                                ReportsAndSettingsDashboard(
+                                    state = state,
+                                    onExportReport = viewModel::exportReport,
+                                    onShareSavedReport = viewModel::shareSavedReport,
+                                    onDeleteSavedReport = viewModel::deleteSavedReport,
+                                    onClearSecurityOccurrences = viewModel::clearSecurityOccurrences,
+                                    onChangeThemeMode = viewModel::changeThemeMode,
+                                    onToggleExternalConsent = viewModel::toggleExternalLookupsConsent,
+                                    onToggleIncludeLogs = viewModel::toggleIncludeLogsInReports,
+                                    onClearLogs = viewModel::clearDiagnosticLogs,
                                     onBackHome = { viewModel.selectTab(VisualizationTab.HOME) }
                                 )
                             }
@@ -885,7 +924,9 @@ private fun BottomNavBar(
                             activeTab == VisualizationTab.WIFI_ANALYZER ||
                             activeTab == VisualizationTab.HISTORY_BASELINE ||
                             activeTab == VisualizationTab.LIVE_MONITOR ||
-                            activeTab == VisualizationTab.DNS_DUAL_STACK)
+                            activeTab == VisualizationTab.DNS_DUAL_STACK ||
+                            activeTab == VisualizationTab.NET_TOOLS ||
+                            activeTab == VisualizationTab.REPORTS)
                     )
                 NavigationBarItem(
                     selected = selected,
@@ -925,47 +966,118 @@ private fun SideNavRail(
     activeTab: VisualizationTab,
     onSelectTab: (VisualizationTab) -> Unit
 ) {
-    NavigationRail(
-        containerColor = MidnightSurface,
-        contentColor = IceWhite,
-        modifier = Modifier.statusBarsPadding()
+    Surface(
+        color = MidnightSurface,
+        border = BorderStroke(1.dp, CardBorderBlue),
+        modifier = Modifier
+            .width(184.dp)
+            .fillMaxHeight()
+            .statusBarsPadding()
     ) {
-        val items = listOf(
-            Triple(VisualizationTab.HOME, "Rastrear", Pair(Icons.Rounded.Search, Icons.Outlined.Search)),
-            Triple(VisualizationTab.PACKET_TRACER, "Topologia", Pair(Icons.Rounded.Hub, Icons.Outlined.Hub)),
-            Triple(VisualizationTab.SIMULATION, "PDUs", Pair(Icons.Rounded.ViewAgenda, Icons.Outlined.ViewAgenda)),
-            Triple(VisualizationTab.MAP_GEO, "Mapa", Pair(Icons.Rounded.Explore, Icons.Outlined.Explore)),
-            Triple(VisualizationTab.DETAILS, "Serviços", Pair(Icons.Rounded.Layers, Icons.Outlined.Layers))
-        )
-        items.forEach { (tab, label, icons) ->
-            val selected = activeTab == tab || (
-                tab == VisualizationTab.HOME &&
-                    (activeTab == VisualizationTab.DEVICE_PROFILE ||
-                        activeTab == VisualizationTab.SECURITY ||
-                        activeTab == VisualizationTab.TERMINAL ||
-                        activeTab == VisualizationTab.WIFI_ANALYZER ||
-                        activeTab == VisualizationTab.HISTORY_BASELINE ||
-                        activeTab == VisualizationTab.LIVE_MONITOR ||
-                        activeTab == VisualizationTab.DNS_DUAL_STACK)
-                )
-            NavigationRailItem(
-                selected = selected,
-                onClick = { onSelectTab(tab) },
-                icon = {
-                    Icon(
-                        imageVector = if (selected) icons.first else icons.second,
-                        contentDescription = label
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
+                com.example.ui.components.RotaNetBrandEmblem(size = 28.dp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = "Rotanet",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = IceWhite
                     )
-                },
-                label = { Text(label, fontSize = 11.sp) },
-                colors = NavigationRailItemDefaults.colors(
-                    selectedIconColor = CyberCyan,
-                    selectedTextColor = CyberCyan,
-                    indicatorColor = CyberCyan.copy(alpha = 0.14f),
-                    unselectedIconColor = MutedSteel,
-                    unselectedTextColor = MutedSteel
-                )
+                    Text(
+                        text = "NOC & REDES",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 8.sp,
+                        color = CyberCyan
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = SubtleDivider)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val navItems = listOf(
+                Triple(VisualizationTab.HOME, "NOC Overview", Icons.Rounded.Search),
+                Triple(VisualizationTab.PACKET_TRACER, "Topologia", Icons.Rounded.Hub),
+                Triple(VisualizationTab.SIMULATION, "PDUs", Icons.Rounded.ViewAgenda),
+                Triple(VisualizationTab.MAP_GEO, "Mapa & Globo", Icons.Rounded.Explore),
+                Triple(VisualizationTab.DETAILS, "Serviços / OSI", Icons.Rounded.Layers),
+                Triple(VisualizationTab.SECURITY, "Segurança", Icons.Rounded.Shield),
+                Triple(VisualizationTab.TERMINAL, "Terminal Linux", Icons.Rounded.Terminal),
+                Triple(VisualizationTab.NET_TOOLS, "NetTools Pro", Icons.Outlined.Search),
+                Triple(VisualizationTab.REPORTS, "Relatórios", Icons.Outlined.Layers)
             )
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
+                navItems.forEach { (tab, label, icon) ->
+                    val selected = activeTab == tab
+                    Surface(
+                        color = if (selected) CyberCyan.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent,
+                        shape = RoundedCornerShape(8.dp),
+                        border = if (selected) BorderStroke(0.8.dp, CyberCyan.copy(alpha = 0.55f)) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectTab(tab) }
+                            .testTag("nav_tab_${tab.name.lowercase()}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = label,
+                                tint = if (selected) CyberCyan else MutedSteel,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(9.dp))
+                            Text(
+                                text = label,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) IceWhite else MutedSteel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                color = EmeraldLive.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.75.dp, EmeraldLive.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldLive)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "SISTEMA ATIVO",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldLive
+                    )
+                }
+            }
         }
     }
 }

@@ -12,7 +12,9 @@ enum class VisualizationTab {
     WIFI_ANALYZER,
     HISTORY_BASELINE,
     LIVE_MONITOR,
-    DNS_DUAL_STACK
+    DNS_DUAL_STACK,
+    NET_TOOLS,
+    REPORTS
 }
 
 enum class GeoViewMode {
@@ -213,7 +215,13 @@ data class TraceSessionState(
     val bufferbloatStatus: String = "Pronto para testar latência sob carga",
     val bufferbloatReport: BufferbloatReport? = null,
     val advancedDnsReport: AdvancedDnsDualStackReport? = null,
-    val isRunningAdvancedDns: Boolean = false
+    val isRunningAdvancedDns: Boolean = false,
+    val netToolsState: NetToolsState = NetToolsState(),
+    val appPreferences: com.example.data.AppPreferences = com.example.data.AppPreferences(),
+    val securityOccurrences: List<com.example.data.SecurityOccurrenceEntity> = emptyList(),
+    val savedReports: List<com.example.data.SavedReportEntity> = emptyList(),
+    val isExportingReport: Boolean = false,
+    val lastReportStatus: String? = null
 ) {
     val effectiveDestinationServiceName: String
         get() = if (!autoDetectServiceName && customDestinationServiceName.isNotBlank()) {
