@@ -1,0 +1,1408 @@
+package com.example.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.AppDatabase
+import com.example.data.TraceHistoryEntity
+import com.example.data.TraceHistoryRepository
+import com.example.model.DetailsSubTab
+import com.example.model.GeoViewMode
+import com.example.model.PacketTracerBuilder
+import com.example.model.PacketTracerEvent
+import com.example.model.PresetTarget
+import com.example.model.ProtocolFilter
+import com.example.model.TerminalLine
+import com.example.model.TerminalLineKind
+import com.example.model.TermuxBridgeEvent
+import com.example.model.TermuxCommandType
+import com.example.model.TracePhase
+import com.example.model.TraceSessionState
+import com.example.model.VisualizationTab
+import com.example.network.AdvancedDnsDualStackEngine
+import com.example.network.BaselineComparator
+import com.example.network.LinuxTerminalEngine
+import com.example.network.LiveLatencyMonitorEngine
+import com.example.network.MapTileManager
+import com.example.network.NetworkTracerEngine
+import com.example.network.SecurityAuditEngine
+import com.example.network.TerminalExecutionSummary
+import com.example.network.TerminalOutputChunk
+import com.example.network.TermuxBridge
+import com.example.network.TermuxBridgeBus
+import com.example.network.TermuxIncomingPayload
+import com.example.network.TraceEvent
+import com.example.network.WifiAnalyzerEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class TraceViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val engine = NetworkTracerEngine(application.applicationContext)
+    private val securityEngine = SecurityAuditEngine(application.applicationContext)
+    private val terminalEngine = LinuxTerminalEngine(application.applicationContext)
+    private val wifiEngine = WifiAnalyzerEngine(application.applicationContext)
+    private val latencyMonitorEngine = LiveLatencyMonitorEngine()
+    private val advancedDnsEngine = AdvancedDnsDualStackEngine()
+    private val historyRepository = TraceHistoryRepository(
+        AppDatabase.getInstance(application.applicationContext).traceHistoryDao()
+    )
+    val tileManager = MapTileManager()
+
+    val presets = listOf(
+        PresetTarget("Google DNS", "8.8.8.8", "IP"),
+        PresetTarget("Google Web", "https://google.com", "HTTPS"),
+        PresetTarget("Cloudflare", "1.1.1.1", "IP"),
+        PresetTarget("GitHub", "https://github.com", "TLS 1.3"),
+        PresetTarget("Registro.br", "https://registro.br", "BR"),
+        PresetTarget("Wikipedia", "https://wikipedia.org", "HTTP/2")
+    )
+
+    private val _uiState = MutableStateFlow(TraceSessionState())
+    val uiState: StateFlow<TraceSessionState> = _uiState.asStateFlow()
+
+    private var traceJob: Job? = null
+    private var securityScanJob: Job? = null
+    private var liveMonitorJob: Job? = null
+    private var liveChartJob: Job? = null
+    private var bufferbloatJob: Job? = null
+    private var advancedDnsJob: Job? = null
+    private var terminalJob: Job? = null
+    private var wifiScanJob: Job? = null
+    private var nextTerminalLineId = 1L
+    private var nextBridgeEventId = 1L
+    private var nextLiveSampleIndex = 1
+
+    init {
+        refreshTelemetry()
+        initTerminalEnvironment()
+        observeTermuxBridgeEvents()
+        observeTraceHistory()
+        startPacketAnimationLoop()
+    }
+
+    private fun startPacketAnimationLoop() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(16L)
+                val state = _uiState.value
+                if (!state.isPlayingPacket) continue
+
+                if ((state.activeTab == VisualizationTab.PACKET_TRACER || state.activeTab == VisualizationTab.SIMULATION) && state.isSimulationMode) {
+                    val pduEvents = state.filteredPduEvents
+                    if (pduEvents.isNotEmpty()) {
+                        val step = 0.012f * state.playbackSpeed
+                        val nextProgress = state.packetProgress + step
+                        if (nextProgress >= 1f) {
+                            val nextIdx = (state.activePduEventIndex + 1) % pduEvents.size
+                            _uiState.update {
+                                it.copy(
+                                    packetProgress = 0f,
+                                    activePduEventIndex = nextIdx
+                                )
+                            }
+                        } else {
+                            _uiState.update { it.copy(packetProgress = nextProgress) }
+                        }
+                    }
+                } else if (state.filteredHops.size >= 2) {
+                    val step = 0.0038f * state.playbackSpeed
+                    val next = (state.packetProgress + step).let { if (it >= 1f) 0f else it }
+                    _uiState.update { it.copy(packetProgress = next) }
+                }
+            }
+        }
+    }
+
+    private fun rebuildSimulationEvents(state: TraceSessionState): TraceSessionState {
+        val originName = state.deviceDisplayName.trim().ifBlank { "Dispositivo" }
+        val serviceName = state.effectiveDestinationServiceName
+        val lastIdx = state.hops.lastIndex
+        val labeledHops = state.hops.mapIndexed { idx, hop ->
+            hop.copy(
+                roleLabel = com.example.model.formatRouterHopLabel(
+                    hop = hop,
+                    index = idx,
+                    lastIndex = lastIdx,
+                    deviceName = originName,
+                    destinationServiceName = serviceName
+                )
+            )
+        }
+        val updatedState = state.copy(hops = labeledHops)
+        val events = PacketTracerBuilder.buildEvents(
+            telemetry = updatedState.telemetry,
+            dns = updatedState.dns,
+            visibleHops = updatedState.visibleHops,
+            transport = updatedState.transport,
+            deviceName = originName,
+            destinationServiceName = serviceName
+        )
+        val filteredCount = if (updatedState.selectedProtocolFilter == ProtocolFilter.ALL) {
+            events.size
+        } else {
+            events.count { it.filterCategory == updatedState.selectedProtocolFilter }
+        }
+        val clampedIdx = if (filteredCount == 0) 0 else updatedState.activePduEventIndex.coerceIn(0, filteredCount - 1)
+        return updatedState.copy(
+            simulationEvents = events,
+            activePduEventIndex = clampedIdx
+        )
+    }
+
+    fun refreshTelemetry() {
+        val telemetry = engine.readDeviceTelemetry()
+        _uiState.update { current ->
+            val autoName = if (!current.hasCustomDeviceName && telemetry.realDeviceName.isNotBlank()) {
+                telemetry.realDeviceName
+            } else {
+                current.deviceDisplayName
+            }
+            current.copy(
+                telemetry = telemetry,
+                deviceDisplayName = autoName,
+                showPermissionBanner = !telemetry.locationPermissionGranted && current.showPermissionBanner
+            )
+        }
+    }
+
+    fun onLocationPermissionResult(granted: Boolean) {
+        val telemetry = engine.readDeviceTelemetry().copy(locationPermissionGranted = granted)
+        _uiState.update { current ->
+            val autoName = if (!current.hasCustomDeviceName && telemetry.realDeviceName.isNotBlank()) {
+                telemetry.realDeviceName
+            } else {
+                current.deviceDisplayName
+            }
+            current.copy(
+                telemetry = telemetry,
+                deviceDisplayName = autoName,
+                showPermissionBanner = false
+            )
+        }
+        // If user just granted permission and we already had a trace, update origin telemetry
+        if (granted && _uiState.value.hops.isNotEmpty() && !_uiState.value.isTracing) {
+            startTrace()
+        }
+        if (_uiState.value.activeTab == VisualizationTab.WIFI_ANALYZER) {
+            runWifiAnalysis()
+        }
+    }
+
+    fun dismissPermissionBanner() {
+        _uiState.update { it.copy(showPermissionBanner = false) }
+    }
+
+    fun updateTargetInput(value: String) {
+        _uiState.update { it.copy(targetInput = value, errorMessage = null) }
+    }
+
+    fun selectPresetAndTrace(preset: PresetTarget) {
+        _uiState.update { it.copy(targetInput = preset.target, errorMessage = null) }
+        startTrace(preset.target)
+    }
+
+    fun selectTab(tab: VisualizationTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+        if (tab == VisualizationTab.SECURITY && _uiState.value.securityAudit == null && !_uiState.value.isScanningSecurity) {
+            runSecurityScan()
+        }
+        if (tab == VisualizationTab.WIFI_ANALYZER && _uiState.value.wifiReport == null && !_uiState.value.isScanningWifi) {
+            runWifiAnalysis()
+        }
+        if (tab == VisualizationTab.LIVE_MONITOR && !_uiState.value.isLiveChartMonitoring && _uiState.value.liveLatencySamples.isEmpty()) {
+            toggleLiveChartMonitor(true)
+        }
+        if (tab == VisualizationTab.DNS_DUAL_STACK && _uiState.value.advancedDnsReport == null && !_uiState.value.isRunningAdvancedDns) {
+            runAdvancedDnsAudit()
+        }
+        if (tab == VisualizationTab.TERMINAL) {
+            refreshTermuxCompatibility()
+        }
+    }
+
+    fun runWifiAnalysis() {
+        if (_uiState.value.isScanningWifi) return
+        wifiScanJob?.cancel()
+        _uiState.update { it.copy(isScanningWifi = true) }
+        wifiScanJob = viewModelScope.launch {
+            try {
+                val freshTelemetry = withContext(Dispatchers.IO) {
+                    engine.readDeviceTelemetry()
+                }
+                _uiState.update { current ->
+                    val autoName = if (!current.hasCustomDeviceName && freshTelemetry.realDeviceName.isNotBlank()) {
+                        freshTelemetry.realDeviceName
+                    } else {
+                        current.deviceDisplayName
+                    }
+                    current.copy(telemetry = freshTelemetry, deviceDisplayName = autoName)
+                }
+                val report = wifiEngine.runWifiAnalysis(freshTelemetry)
+                _uiState.update {
+                    it.copy(
+                        wifiReport = report,
+                        isScanningWifi = false
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isScanningWifi = false) }
+            }
+        }
+    }
+
+    fun runSecurityScan() {
+        if (_uiState.value.isScanningSecurity) return
+        securityScanJob?.cancel()
+        val snapshot = _uiState.value
+        _uiState.update { it.copy(isScanningSecurity = true) }
+        securityScanJob = viewModelScope.launch {
+            try {
+                val report = securityEngine.runSecurityAudit(
+                    targetInput = snapshot.targetInput,
+                    telemetry = snapshot.telemetry,
+                    dns = snapshot.dns,
+                    hops = snapshot.hops,
+                    transport = snapshot.transport
+                )
+                _uiState.update {
+                    it.copy(
+                        securityAudit = report,
+                        isScanningSecurity = false
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isScanningSecurity = false) }
+            }
+        }
+    }
+
+    fun toggleLiveSecurityMonitor(enabled: Boolean) {
+        _uiState.update { it.copy(isLiveSecurityMonitorEnabled = enabled) }
+        liveMonitorJob?.cancel()
+        if (enabled) {
+            liveMonitorJob = viewModelScope.launch {
+                while (isActive && _uiState.value.isLiveSecurityMonitorEnabled) {
+                    if (!_uiState.value.isScanningSecurity && !_uiState.value.isTracing) {
+                        val snapshot = _uiState.value
+                        val report = runCatching {
+                            securityEngine.runSecurityAudit(
+                                targetInput = snapshot.targetInput,
+                                telemetry = snapshot.telemetry,
+                                dns = snapshot.dns,
+                                hops = snapshot.hops,
+                                transport = snapshot.transport
+                            )
+                        }.getOrNull()
+                        if (report != null) {
+                            _uiState.update {
+                                it.copy(
+                                    securityAudit = report,
+                                    isScanningSecurity = false
+                                )
+                            }
+                        }
+                    }
+                    delay(5500L)
+                }
+            }
+        }
+    }
+
+    fun selectGeoViewMode(mode: GeoViewMode) {
+        _uiState.update { it.copy(geoViewMode = mode) }
+    }
+
+    fun selectDetailsSubTab(subTab: DetailsSubTab) {
+        _uiState.update { it.copy(detailsSubTab = subTab) }
+    }
+
+    fun updateDeviceDisplayName(name: String) {
+        _uiState.update {
+            rebuildSimulationEvents(
+                it.copy(
+                    deviceDisplayName = name,
+                    hasCustomDeviceName = true
+                )
+            )
+        }
+    }
+
+    fun resetToRealDeviceName() {
+        _uiState.update { current ->
+            val realName = current.telemetry.realDeviceName.ifBlank { current.deviceDisplayName }
+            rebuildSimulationEvents(
+                current.copy(
+                    deviceDisplayName = realName,
+                    hasCustomDeviceName = false
+                )
+            )
+        }
+    }
+
+    fun updateDevicePresentation(presentation: String) {
+        _uiState.update { it.copy(devicePresentation = presentation) }
+    }
+
+    fun updateCustomDestinationServiceName(serviceName: String) {
+        _uiState.update {
+            rebuildSimulationEvents(
+                it.copy(
+                    customDestinationServiceName = serviceName,
+                    autoDetectServiceName = false
+                )
+            )
+        }
+    }
+
+    fun toggleAutoDetectServiceName(enabled: Boolean) {
+        _uiState.update {
+            rebuildSimulationEvents(it.copy(autoDetectServiceName = enabled))
+        }
+    }
+
+    fun selectHop(index: Int?) {
+        _uiState.update { state ->
+            val activeHops = state.filteredHops
+            val syncedProgress = if (index != null && activeHops.size >= 2 && index in activeHops.indices) {
+                index.toFloat() / (activeHops.size - 1).toFloat()
+            } else {
+                state.packetProgress
+            }
+            val matchingPduIndex = if (index != null) {
+                state.filteredPduEvents.indexOfFirst { it.relatedHopIndex == index }
+                    .takeIf { it >= 0 } ?: state.activePduEventIndex
+            } else {
+                state.activePduEventIndex
+            }
+            state.copy(
+                selectedHopIndex = index,
+                packetProgress = syncedProgress,
+                activePduEventIndex = matchingPduIndex
+            )
+        }
+    }
+
+    fun selectProtocolFilter(filter: ProtocolFilter) {
+        _uiState.update {
+            it.copy(
+                selectedProtocolFilter = filter,
+                selectedHopIndex = null,
+                packetProgress = 0f,
+                activePduEventIndex = 0
+            )
+        }
+    }
+
+    fun toggleFilterPanel() {
+        _uiState.update { it.copy(isFilterPanelExpanded = !it.isFilterPanelExpanded) }
+    }
+
+    fun toggleCameraTracking() {
+        _uiState.update { it.copy(trackCameraOnSelection = !it.trackCameraOnSelection) }
+    }
+
+    fun toggleSimulationMode(simulation: Boolean) {
+        _uiState.update {
+            it.copy(
+                isSimulationMode = simulation,
+                packetProgress = 0f,
+                isPlayingPacket = true
+            )
+        }
+    }
+
+    fun toggleEventListPanel() {
+        _uiState.update { it.copy(showEventListPanel = !it.showEventListPanel) }
+    }
+
+    fun selectPduEvent(index: Int, openInspector: Boolean = false) {
+        _uiState.update { state ->
+            val list = state.filteredPduEvents
+            if (list.isEmpty()) return@update state
+            val clamped = index.coerceIn(0, list.lastIndex)
+            val event = list[clamped]
+            state.copy(
+                activePduEventIndex = clamped,
+                packetProgress = 0.5f,
+                isPlayingPacket = false,
+                isSimulationMode = true,
+                inspectedPduEvent = if (openInspector) event else state.inspectedPduEvent
+            )
+        }
+    }
+
+    fun stepForwardPdu() {
+        _uiState.update { state ->
+            val list = state.filteredPduEvents
+            if (list.isEmpty()) return@update state
+            val next = (state.activePduEventIndex + 1) % list.size
+            state.copy(
+                isSimulationMode = true,
+                isPlayingPacket = false,
+                activePduEventIndex = next,
+                packetProgress = 0.55f
+            )
+        }
+    }
+
+    fun stepBackPdu() {
+        _uiState.update { state ->
+            val list = state.filteredPduEvents
+            if (list.isEmpty()) return@update state
+            val prev = if (state.activePduEventIndex <= 0) list.lastIndex else state.activePduEventIndex - 1
+            state.copy(
+                isSimulationMode = true,
+                isPlayingPacket = false,
+                activePduEventIndex = prev,
+                packetProgress = 0.55f
+            )
+        }
+    }
+
+    fun inspectPduEvent(event: PacketTracerEvent?) {
+        _uiState.update { it.copy(inspectedPduEvent = event) }
+    }
+
+    fun inspectActiveOrHopPdu(hopIndex: Int? = null) {
+        val state = _uiState.value
+        val pduList = state.filteredPduEvents
+        val target = if (hopIndex != null) {
+            pduList.firstOrNull { it.relatedHopIndex == hopIndex }
+                ?: pduList.getOrNull(state.activePduEventIndex)
+        } else {
+            pduList.getOrNull(state.activePduEventIndex)
+        }
+        if (target != null) {
+            _uiState.update { it.copy(inspectedPduEvent = target, isPlayingPacket = false) }
+        }
+    }
+
+    fun pingHop(visibleIndex: Int) {
+        val state = _uiState.value
+        val targetHop = state.filteredHops.getOrNull(visibleIndex) ?: return
+        val fullIndex = state.hops.indexOfFirst {
+            it.hopNumber == targetHop.hopNumber && it.ip == targetHop.ip
+        }
+        if (fullIndex < 0) return
+
+        _uiState.update { current ->
+            val updated = current.hops.toMutableList()
+            updated[fullIndex] = updated[fullIndex].copy(isPingingLive = true)
+            current.copy(hops = updated)
+        }
+
+        val port = state.transport?.port ?: state.dns?.port ?: 443
+        viewModelScope.launch {
+            val (rtt, note) = engine.probeSingleHopPing(targetHop.ip, port)
+            _uiState.update { current ->
+                val updated = current.hops.toMutableList()
+                val idxNow = updated.indexOfFirst {
+                    it.hopNumber == targetHop.hopNumber && it.ip == targetHop.ip
+                }
+                if (idxNow >= 0) {
+                    updated[idxNow] = updated[idxNow].copy(
+                        isPingingLive = false,
+                        livePingMs = rtt ?: updated[idxNow].livePingMs,
+                        livePingNote = note
+                    )
+                }
+                rebuildSimulationEvents(current.copy(hops = updated))
+            }
+        }
+    }
+
+    fun toggleEstimatedBackbone(enabled: Boolean) {
+        _uiState.update {
+            rebuildSimulationEvents(
+                it.copy(includeEstimatedBackbone = enabled, selectedHopIndex = null, activePduEventIndex = 0)
+            )
+        }
+    }
+
+    fun togglePacketPlayback() {
+        _uiState.update { it.copy(isPlayingPacket = !it.isPlayingPacket) }
+    }
+
+    fun cyclePlaybackSpeed() {
+        _uiState.update { state ->
+            val nextSpeed = when (state.playbackSpeed) {
+                0.5f -> 1f
+                1f -> 2f
+                else -> 0.5f
+            }
+            state.copy(playbackSpeed = nextSpeed)
+        }
+    }
+
+    fun stepPacketToHop(hopIndex: Int) {
+        val count = _uiState.value.filteredHops.size
+        if (count < 2) return
+        val clamped = hopIndex.coerceIn(0, count - 1)
+        val progress = clamped.toFloat() / (count - 1).toFloat()
+        _uiState.update {
+            it.copy(
+                isPlayingPacket = false,
+                packetProgress = progress,
+                selectedHopIndex = clamped
+            )
+        }
+    }
+
+    fun stopTrace() {
+        traceJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isTracing = false,
+                phase = if (it.hops.isNotEmpty()) TracePhase.COMPLETED else TracePhase.IDLE
+            )
+        }
+    }
+
+    fun startTrace(overrideTarget: String? = null) {
+        val target = (overrideTarget ?: _uiState.value.targetInput).trim()
+        if (target.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Digite um IP ou URL válida.") }
+            return
+        }
+
+        traceJob?.cancel()
+        _uiState.update {
+            it.copy(
+                targetInput = target,
+                isTracing = true,
+                phase = TracePhase.TELEMETRY,
+                dns = null,
+                hops = emptyList(),
+                transport = null,
+                selectedHopIndex = null,
+                natFilteredWarning = false,
+                errorMessage = null,
+                packetProgress = 0f,
+                isPlayingPacket = true,
+                simulationEvents = emptyList(),
+                activePduEventIndex = 0,
+                inspectedPduEvent = null,
+                securityAudit = null
+            )
+        }
+
+        traceJob = viewModelScope.launch {
+            engine.runTrace(target).collect { event ->
+                when (event) {
+                    is TraceEvent.PhaseChanged -> {
+                        _uiState.update {
+                            it.copy(
+                                phase = event.phase,
+                                isTracing = event.phase != TracePhase.COMPLETED
+                            )
+                        }
+                        if (event.phase == TracePhase.COMPLETED) {
+                            runSecurityScan()
+                            syncSessionEnvToRootFs()
+                            persistTraceHistoryAndComputeBaseline()
+                        }
+                    }
+                    is TraceEvent.TelemetryReady -> {
+                        _uiState.update { current ->
+                            val autoName = if (!current.hasCustomDeviceName && event.telemetry.realDeviceName.isNotBlank()) {
+                                event.telemetry.realDeviceName
+                            } else {
+                                current.deviceDisplayName
+                            }
+                            rebuildSimulationEvents(
+                                current.copy(
+                                    telemetry = event.telemetry,
+                                    deviceDisplayName = autoName
+                                )
+                            )
+                        }
+                    }
+                    is TraceEvent.DnsReady -> {
+                        _uiState.update { rebuildSimulationEvents(it.copy(dns = event.dns)) }
+                    }
+                    is TraceEvent.HopsUpdated -> {
+                        _uiState.update {
+                            rebuildSimulationEvents(
+                                it.copy(
+                                    hops = event.hops,
+                                    natFilteredWarning = event.natFiltered
+                                )
+                            )
+                        }
+                    }
+                    is TraceEvent.TransportReady -> {
+                        _uiState.update { current ->
+                            val t = event.transport
+                            val d = current.dns
+                            val enrichedHops = current.hops.map { hop ->
+                                if (hop.isOrigin || hop.isDestination) {
+                                    val updatedProtos = hop.protocols.toMutableSet()
+                                    if (t.tcpHandshakeMs != null) updatedProtos.add("TCP")
+                                    if (t.isTls) updatedProtos.add("TLS")
+                                    if (t.httpStatusCode != null) updatedProtos.add("HTTP")
+                                    if (d != null && (!d.isRawIpInput || d.primaryIp == "8.8.8.8" || d.primaryIp == "1.1.1.1")) {
+                                        updatedProtos.add("DNS")
+                                    }
+                                    val updatedRealName = if (hop.isDestination) {
+                                        listOfNotNull(
+                                            hop.realDeviceName.takeIf { it.isNotBlank() }
+                                                ?: d?.canonicalHost?.takeIf { it.isNotBlank() }
+                                                ?: hop.hostname.takeIf { it.isNotBlank() },
+                                            t.serverHeader?.takeIf { it.isNotBlank() }?.let { "Srv: $it" }
+                                        ).distinct().joinToString(" • ")
+                                    } else {
+                                        hop.realDeviceName
+                                    }
+                                    val updatedIdentifier = if (hop.isDestination) {
+                                        listOfNotNull(
+                                            hop.ip,
+                                            hop.geo?.asn?.takeIf { it.isNotBlank() },
+                                            "TCP/${t.port}"
+                                        ).distinct().joinToString(" • ")
+                                    } else {
+                                        hop.deviceIdentifier
+                                    }
+                                    hop.copy(
+                                        protocols = updatedProtos.toList(),
+                                        realDeviceName = updatedRealName,
+                                        deviceIdentifier = updatedIdentifier
+                                    )
+                                } else {
+                                    hop
+                                }
+                            }
+                            rebuildSimulationEvents(current.copy(transport = t, hops = enrichedHops))
+                        }
+                    }
+                    is TraceEvent.Failed -> {
+                        _uiState.update {
+                            it.copy(
+                                isTracing = false,
+                                phase = TracePhase.IDLE,
+                                errorMessage = event.message
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun nextLine(text: String, kind: TerminalLineKind = TerminalLineKind.OUTPUT): TerminalLine {
+        return TerminalLine(id = nextTerminalLineId++, text = text, kind = kind)
+    }
+
+    private fun initTerminalEnvironment() {
+        viewModelScope.launch {
+            val (installed, stats) = withContext(Dispatchers.IO) {
+                terminalEngine.ensureRootFsInitialized()
+            }
+            val compat = TermuxBridge.detectCompatibility(getApplication())
+            val host = terminalEngine.hostLabel
+            val motd = listOf(
+                nextLine("RotaNet Linux Shell • Kernel Android (${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64"})", TerminalLineKind.INFO),
+                nextLine("RootFS no armazenamento do celular: ${stats.rootFsPath}", TerminalLineKind.SUCCESS),
+                nextLine("Espaço livre no aparelho: ${stats.freeStorageMb} MB • Pacotes APT ativos: ${installed.size}", TerminalLineKind.INFO),
+                nextLine("Termux Bridge: ${compat.diagnosticNote}", if (compat.termuxInstalled && compat.runCommandPermissionGranted) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING),
+                nextLine("Digite 'help', 'apt-get update' ou 'apt-get install curl' para começar.", TerminalLineKind.OUTPUT)
+            )
+            _uiState.update { state ->
+                state.copy(
+                    terminalState = state.terminalState.copy(
+                        lines = if (state.terminalState.lines.isEmpty()) motd else state.terminalState.lines,
+                        hostname = host,
+                        installedPackages = installed,
+                        storageStats = stats,
+                        termuxInstalled = compat.termuxInstalled,
+                        termuxCompatibility = compat
+                    )
+                )
+            }
+        }
+    }
+
+    fun updateTerminalInput(input: String) {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(currentInput = input))
+        }
+    }
+
+    fun runTerminalCommand(overrideCmd: String? = null) {
+        val currentTerminal = _uiState.value.terminalState
+        val rawCmd = (overrideCmd ?: currentTerminal.currentInput).trim()
+        if (rawCmd.isEmpty() || currentTerminal.isRunningCommand) return
+
+        val promptPrefix = "${currentTerminal.username}@${currentTerminal.hostname}:${currentTerminal.currentWorkingDir}$"
+        val cmdLineEntry = nextLine("$promptPrefix $rawCmd", TerminalLineKind.COMMAND)
+        val updatedHistory = (currentTerminal.commandHistory + rawCmd).takeLast(40)
+
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + cmdLineEntry).takeLast(400),
+                    currentInput = if (overrideCmd == null) "" else t.currentInput,
+                    isRunningCommand = true,
+                    commandHistory = updatedHistory
+                )
+            )
+        }
+
+        val parsedBridgeCmd = TermuxBridge.parseCommandString(rawCmd)
+
+        terminalJob?.cancel()
+        terminalJob = viewModelScope.launch {
+            try {
+                terminalEngine.executeCommand(
+                    rawCommand = rawCmd,
+                    currentWorkingDir = currentTerminal.currentWorkingDir,
+                    commandHistory = updatedHistory
+                ).collect { item ->
+                    when (item) {
+                        is TerminalOutputChunk -> {
+                            val newLine = nextLine(item.text, item.kind)
+                            _uiState.update { state ->
+                                val t = state.terminalState
+                                state.copy(
+                                    terminalState = t.copy(
+                                        lines = (t.lines + newLine).takeLast(400)
+                                    )
+                                )
+                            }
+                        }
+                        is TerminalExecutionSummary -> {
+                            _uiState.update { state ->
+                                val t = state.terminalState
+                                state.copy(
+                                    terminalState = t.copy(
+                                        lines = if (item.clearConsole) emptyList() else t.lines,
+                                        currentWorkingDir = item.newWorkingDir,
+                                        installedPackages = item.installedPackages,
+                                        storageStats = item.storageStats,
+                                        aptIndexUpdatedAt = item.aptUpdatedAt ?: t.aptIndexUpdatedAt,
+                                        isRunningCommand = false
+                                    )
+                                )
+                            }
+                            if (parsedBridgeCmd != null && parsedBridgeCmd.target.isNotBlank()) {
+                                syncAfterTerminalExecution(parsedBridgeCmd, rawCmd)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    val t = state.terminalState
+                    state.copy(
+                        terminalState = t.copy(
+                            lines = (t.lines + nextLine("Erro na execução: ${e.message}", TerminalLineKind.ERROR)).takeLast(400),
+                            isRunningCommand = false
+                        )
+                    )
+                }
+            } finally {
+                _uiState.update { state ->
+                    if (state.terminalState.isRunningCommand) {
+                        state.copy(terminalState = state.terminalState.copy(isRunningCommand = false))
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelTerminalCommand() {
+        terminalJob?.cancel()
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    isRunningCommand = false,
+                    lines = (t.lines + nextLine("^C Comando interrompido.", TerminalLineKind.WARNING)).takeLast(400)
+                )
+            )
+        }
+    }
+
+    fun clearTerminal() {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(lines = emptyList()))
+        }
+    }
+
+    fun toggleAptManagerSheet(show: Boolean) {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(showAptManagerSheet = show))
+        }
+    }
+
+    fun updateAptIndex() {
+        runTerminalCommand("apt-get update")
+    }
+
+    fun installAptPackage(pkgName: String) {
+        runTerminalCommand("apt-get install -y $pkgName")
+    }
+
+    fun removeAptPackage(pkgName: String) {
+        runTerminalCommand("apt-get remove -y $pkgName")
+    }
+
+    private fun observeTermuxBridgeEvents() {
+        viewModelScope.launch {
+            TermuxBridgeBus.incomingEvents.collect { payload ->
+                handleIncomingTermuxPayload(payload)
+            }
+        }
+    }
+
+    private fun syncSessionEnvToRootFs() {
+        val snapshot = _uiState.value
+        val destIp = snapshot.dns?.primaryIp.orEmpty()
+        viewModelScope.launch(Dispatchers.IO) {
+            terminalEngine.writeSessionContextFile(
+                target = snapshot.targetInput,
+                destIp = destIp,
+                gatewayIp = snapshot.telemetry.gatewayIp,
+                localIp = snapshot.telemetry.localIp,
+                publicIp = snapshot.telemetry.publicIp,
+                wifiSsid = snapshot.telemetry.wifiSsid,
+                httpStatus = snapshot.transport?.httpStatusCode
+            )
+        }
+        _uiState.update { state ->
+            state.copy(
+                terminalState = state.terminalState.copy(
+                    lastSyncedTarget = snapshot.targetInput,
+                    termuxBridgeStatus = "Alvo '${snapshot.targetInput}' pronto no Terminal & Termux"
+                )
+            )
+        }
+    }
+
+    private fun syncAfterTerminalExecution(parsed: com.example.model.ParsedTermuxCommand, rawCmd: String) {
+        val currentTerminal = _uiState.value.terminalState
+        val nowLabel = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        val extraLines = mutableListOf<TerminalLine>()
+        var updatedCompat = currentTerminal.termuxCompatibility
+
+        if (currentTerminal.autoSyncWithApp) {
+            extraLines += nextLine(
+                "[RotaNet Sync] Sincronizando '${parsed.target}' -> Mapa 3D, Packet Tracer, OSI e Segurança...",
+                TerminalLineKind.INFO
+            )
+            triggerDashboardsForCommand(parsed, forceTrace = true)
+        }
+
+        if (currentTerminal.mirrorToExternalTermux) {
+            val dispatch = TermuxBridge.dispatchToTermux(
+                context = getApplication(),
+                rawCommand = rawCmd,
+                target = parsed.target,
+                background = !currentTerminal.termuxForegroundMode
+            )
+            extraLines += nextLine(
+                "[Termux IPC] ${dispatch.message}",
+                if (dispatch.dispatched) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING
+            )
+            updatedCompat = TermuxBridge.detectCompatibility(
+                context = getApplication(),
+                externalAppsBlockedHint = dispatch.needsExternalAppsPermission,
+                lastLatencyMs = currentTerminal.termuxCompatibility.lastLatencyMs,
+                lastDispatchSuccess = if (!dispatch.dispatched) false else currentTerminal.termuxCompatibility.lastDispatchSuccess
+            )
+        }
+
+        val event = TermuxBridgeEvent(
+            id = nextBridgeEventId++,
+            sourceLabel = "Terminal Interno",
+            commandType = parsed.type,
+            rawCommand = rawCmd,
+            target = parsed.target,
+            outputPreview = if (currentTerminal.autoSyncWithApp) "Painéis atualizados para ${parsed.target}" else "Somente console",
+            timestampLabel = nowLabel,
+            syncedToAppDashboards = currentTerminal.autoSyncWithApp
+        )
+
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + extraLines).takeLast(400),
+                    lastSyncedTarget = parsed.target,
+                    termuxBridgeStatus = "Sincronizado: $rawCmd",
+                    termuxInstalled = updatedCompat.termuxInstalled,
+                    termuxCompatibility = updatedCompat,
+                    bridgeEvents = (listOf(event) + t.bridgeEvents).take(20)
+                )
+            )
+        }
+    }
+
+    private fun handleIncomingTermuxPayload(payload: TermuxIncomingPayload) {
+        val parsed = payload.parsed
+        val nowLabel = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        val incomingLines = mutableListOf<TerminalLine>()
+        incomingLines += nextLine(
+            "[Termux → RotaNet] (${parsed.source}) $ ${parsed.rawCommand}",
+            TerminalLineKind.COMMAND
+        )
+
+        val combinedOutput = listOf(payload.stdout, payload.stderr, parsed.outputSnippet)
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        if (combinedOutput.isNotBlank()) {
+            combinedOutput.lines().filter { it.isNotBlank() }.take(14).forEach { outLine ->
+                incomingLines += nextLine(outLine, TerminalLineKind.OUTPUT)
+            }
+        }
+
+        val isSetupCallback = parsed.target == "bridge-setup"
+        val isIpcTestCallback = parsed.target == "ipc-test"
+        val isReturnFromOurDispatch = parsed.source == "Termux RUN_COMMAND"
+        val shouldSyncDashboards = !isSetupCallback &&
+            !isIpcTestCallback &&
+            parsed.target.isNotBlank() &&
+            (!isReturnFromOurDispatch || _uiState.value.hops.isEmpty() || _uiState.value.targetInput != parsed.target)
+
+        val callbackSucceeded = (payload.exitCode ?: 0) == 0 && payload.stderr.isBlank()
+
+        if (shouldSyncDashboards) {
+            triggerDashboardsForCommand(parsed, forceTrace = true)
+            incomingLines += nextLine(
+                "[RotaNet Sync] App replicou '${parsed.commandLabel()}' para '${parsed.target}' (Mapa 3D, Packet Tracer, OSI e Segurança prontos).",
+                TerminalLineKind.SUCCESS
+            )
+        } else if (isSetupCallback) {
+            incomingLines += nextLine(
+                if (callbackSucceeded) "[Termux Bridge] Hook instalado no Termux com sucesso!" else "[Termux Bridge] Retorno: ${payload.stderr.ifBlank { "verifique allow-external-apps=true" }}",
+                if (callbackSucceeded) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING
+            )
+        } else if (isIpcTestCallback) {
+            val ipcOk = (payload.exitCode ?: 0) == 0 &&
+                (payload.stdout.contains("ROTANET_IPC_OK") || payload.stderr.isBlank())
+            val latLabel = payload.latencyMs?.let { "${it} ms" } ?: "OK"
+            incomingLines += nextLine(
+                if (ipcOk) {
+                    "[Termux IPC OK] Ponte bidirecional 100% ativa ($latLabel)!"
+                } else {
+                    "[Termux IPC Alerta] ${payload.stderr.ifBlank { "Verifique allow-external-apps=true em ~/.termux/termux.properties" }}"
+                },
+                if (ipcOk) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING
+            )
+        }
+
+        val bridgeEvent = TermuxBridgeEvent(
+            id = nextBridgeEventId++,
+            sourceLabel = parsed.source,
+            commandType = parsed.type,
+            rawCommand = parsed.rawCommand,
+            target = parsed.target,
+            outputPreview = combinedOutput.lines().firstOrNull { it.isNotBlank() }
+                ?: if (isIpcTestCallback) "Teste IPC (${payload.latencyMs ?: 0} ms)" else "Sincronizado nos painéis",
+            timestampLabel = nowLabel,
+            syncedToAppDashboards = shouldSyncDashboards
+        )
+
+        val currentCompat = _uiState.value.terminalState.termuxCompatibility
+        val blockedHint = if (callbackSucceeded || payload.stdout.isNotBlank()) {
+            false
+        } else if (payload.stderr.contains("external", ignoreCase = true) || isSetupCallback || isIpcTestCallback) {
+            true
+        } else {
+            currentCompat.externalAppsLikelyBlocked
+        }
+        val refreshedCompat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = blockedHint,
+            lastLatencyMs = payload.latencyMs ?: currentCompat.lastLatencyMs,
+            lastDispatchSuccess = if (isReturnFromOurDispatch || isIpcTestCallback || isSetupCallback) {
+                callbackSucceeded || payload.stdout.isNotBlank()
+            } else {
+                true
+            }
+        )
+
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + incomingLines).takeLast(400),
+                    lastSyncedTarget = if (parsed.target.isNotBlank() && !isSetupCallback && !isIpcTestCallback) parsed.target else t.lastSyncedTarget,
+                    lastTermuxStdout = if (combinedOutput.isNotBlank()) combinedOutput.take(2500) else t.lastTermuxStdout,
+                    termuxBridgeStatus = when {
+                        isIpcTestCallback -> {
+                            val lat = payload.latencyMs?.let { "${it} ms" } ?: "OK"
+                            if (callbackSucceeded || payload.stdout.isNotBlank()) "IPC Termux 100% ativo ($lat)" else "IPC Termux com aviso"
+                        }
+                        isSetupCallback -> if (callbackSucceeded) "Hook Termux instalado ($nowLabel)" else "Verifique allow-external-apps=true"
+                        else -> "Sincronizado do Termux: ${parsed.rawCommand}"
+                    },
+                    termuxInstalled = refreshedCompat.termuxInstalled,
+                    termuxCompatibility = refreshedCompat,
+                    bridgeEvents = (listOf(bridgeEvent) + t.bridgeEvents).take(20)
+                )
+            )
+        }
+    }
+
+    private fun com.example.model.ParsedTermuxCommand.commandLabel(): String = type.label
+
+    private fun triggerDashboardsForCommand(parsed: com.example.model.ParsedTermuxCommand, forceTrace: Boolean) {
+        val target = parsed.target.trim()
+        if (target.isEmpty()) return
+        if (forceTrace) {
+            startTrace(target)
+        }
+        if (parsed.type == TermuxCommandType.NMAP || parsed.type == TermuxCommandType.TLS_OPENSSL) {
+            runSecurityScan()
+        }
+    }
+
+    fun refreshTermuxCompatibility() {
+        val currentCompat = _uiState.value.terminalState.termuxCompatibility
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = currentCompat.externalAppsLikelyBlocked,
+            lastLatencyMs = currentCompat.lastLatencyMs,
+            lastDispatchSuccess = currentCompat.lastDispatchSuccess
+        )
+        _uiState.update { state ->
+            state.copy(
+                terminalState = state.terminalState.copy(
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat
+                )
+            )
+        }
+    }
+
+    fun onTermuxPermissionResult(granted: Boolean) {
+        val currentCompat = _uiState.value.terminalState.termuxCompatibility
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = currentCompat.externalAppsLikelyBlocked,
+            lastLatencyMs = currentCompat.lastLatencyMs,
+            lastDispatchSuccess = currentCompat.lastDispatchSuccess
+        )
+        val msg = if (granted) {
+            "Permissão Android RUN_COMMAND concedida! IPC direto liberado."
+        } else {
+            "Permissão RUN_COMMAND negada. Você ainda pode usar o modo Compartilhar / Copiar 1-Linha."
+        }
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + nextLine("[Permissão Termux] $msg", if (granted) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING)).takeLast(400),
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat,
+                    termuxBridgeStatus = msg
+                )
+            )
+        }
+    }
+
+    fun toggleTermuxForegroundMode(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(termuxForegroundMode = enabled))
+        }
+    }
+
+    fun testTermuxIpcConnection() {
+        val dispatch = TermuxBridge.dispatchConnectionTest(getApplication())
+        val currentCompat = _uiState.value.terminalState.termuxCompatibility
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = dispatch.needsExternalAppsPermission,
+            lastLatencyMs = currentCompat.lastLatencyMs,
+            lastDispatchSuccess = if (!dispatch.dispatched) false else currentCompat.lastDispatchSuccess
+        )
+        _uiState.update { state ->
+            val t = state.terminalState
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + nextLine("[Teste IPC Termux] ${dispatch.message}", if (dispatch.dispatched) TerminalLineKind.INFO else TerminalLineKind.WARNING)).takeLast(400),
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat,
+                    termuxBridgeStatus = dispatch.message
+                )
+            )
+        }
+    }
+
+    fun toggleTermuxBridgeSheet(show: Boolean) {
+        val currentCompat = _uiState.value.terminalState.termuxCompatibility
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = currentCompat.externalAppsLikelyBlocked,
+            lastLatencyMs = currentCompat.lastLatencyMs,
+            lastDispatchSuccess = currentCompat.lastDispatchSuccess
+        )
+        _uiState.update { state ->
+            state.copy(
+                terminalState = state.terminalState.copy(
+                    showTermuxBridgeSheet = show,
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat
+                )
+            )
+        }
+    }
+
+    fun toggleAutoSyncWithApp(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(autoSyncWithApp = enabled))
+        }
+    }
+
+    fun toggleMirrorToExternalTermux(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(terminalState = state.terminalState.copy(mirrorToExternalTermux = enabled))
+        }
+    }
+
+    fun sendCommandToTermuxAndApp(rawCommand: String) {
+        val trimmed = rawCommand.trim()
+        if (trimmed.isEmpty()) return
+        val parsed = TermuxBridge.parseCommandString(trimmed)
+        val target = parsed?.target ?: _uiState.value.targetInput
+        val currentTerminal = _uiState.value.terminalState
+
+        val dispatch = TermuxBridge.dispatchToTermux(
+            context = getApplication(),
+            rawCommand = trimmed,
+            target = target,
+            background = !currentTerminal.termuxForegroundMode
+        )
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = dispatch.needsExternalAppsPermission,
+            lastLatencyMs = currentTerminal.termuxCompatibility.lastLatencyMs,
+            lastDispatchSuccess = if (!dispatch.dispatched) false else currentTerminal.termuxCompatibility.lastDispatchSuccess
+        )
+        _uiState.update { state ->
+            val t = state.terminalState
+            val msgLine = nextLine(
+                "[Ponte → Termux] ${dispatch.message}",
+                if (dispatch.dispatched) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING
+            )
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + msgLine).takeLast(400),
+                    termuxBridgeStatus = dispatch.message,
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat
+                )
+            )
+        }
+        // Also run locally inside RotaNet so both Terminal and App dashboards immediately reflect it
+        runTerminalCommand(trimmed)
+    }
+
+    fun installTermuxHookBridge() {
+        val currentTerminal = _uiState.value.terminalState
+        val dispatch = TermuxBridge.installBridgeHookInTermux(
+            context = getApplication(),
+            background = !currentTerminal.termuxForegroundMode
+        )
+        val compat = TermuxBridge.detectCompatibility(
+            context = getApplication(),
+            externalAppsBlockedHint = dispatch.needsExternalAppsPermission,
+            lastLatencyMs = currentTerminal.termuxCompatibility.lastLatencyMs,
+            lastDispatchSuccess = if (!dispatch.dispatched) false else currentTerminal.termuxCompatibility.lastDispatchSuccess
+        )
+        _uiState.update { state ->
+            val t = state.terminalState
+            val msgLine = nextLine(
+                "[Termux Bridge] ${dispatch.message}",
+                if (dispatch.dispatched) TerminalLineKind.SUCCESS else TerminalLineKind.WARNING
+            )
+            state.copy(
+                terminalState = t.copy(
+                    lines = (t.lines + msgLine).takeLast(400),
+                    termuxBridgeStatus = dispatch.message,
+                    termuxInstalled = compat.termuxInstalled,
+                    termuxCompatibility = compat
+                )
+            )
+        }
+    }
+
+    fun importFromTermuxText(pastedText: String): Boolean {
+        val parsed = TermuxBridge.parseSharedOutputOrText(pastedText) ?: return false
+        handleIncomingTermuxPayload(
+            TermuxIncomingPayload(
+                parsed = parsed,
+                stdout = pastedText.trim()
+            )
+        )
+        return true
+    }
+
+    // 1. Trace History & Baseline (Room)
+    private fun observeTraceHistory() {
+        viewModelScope.launch {
+            historyRepository.allHistory.collect { list ->
+                _uiState.update { state ->
+                    val currentHost = BaselineComparator.normalizeHost(state.targetInput, state.dns?.host)
+                    val baseline = list.firstOrNull { it.normalizedHost == currentHost && it.isPinnedBaseline }
+                        ?: list.filter { it.normalizedHost == currentHost }.getOrNull(1)
+                    val comparison = baseline?.let { BaselineComparator.compare(state, it) } ?: state.baselineComparison
+                    state.copy(
+                        traceHistory = list,
+                        baselineComparison = comparison
+                    )
+                }
+            }
+        }
+    }
+
+    private fun persistTraceHistoryAndComputeBaseline() {
+        val snapshotState = _uiState.value
+        val entity = BaselineComparator.buildSnapshotEntity(snapshotState) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existingBaseline = historyRepository.findBaselineForHost(entity.normalizedHost)
+            val comparison = existingBaseline?.let { BaselineComparator.compareSnapshots(entity, it) }
+            historyRepository.saveSnapshot(entity)
+            _uiState.update { it.copy(baselineComparison = comparison) }
+        }
+    }
+
+    fun pinHistoryAsBaseline(entity: TraceHistoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            historyRepository.pinBaseline(entity.id, entity.normalizedHost)
+            val currentComparison = BaselineComparator.compare(_uiState.value, entity)
+            if (currentComparison != null) {
+                _uiState.update { it.copy(baselineComparison = currentComparison) }
+            }
+        }
+    }
+
+    fun deleteHistoryEntry(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            historyRepository.deleteSnapshot(id)
+        }
+    }
+
+    fun clearAllTraceHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            historyRepository.clearHistory()
+            _uiState.update { it.copy(baselineComparison = null) }
+        }
+    }
+
+    fun rerunFromHistory(entity: TraceHistoryEntity) {
+        startTrace(entity.targetInput)
+        selectTab(VisualizationTab.HOME)
+    }
+
+    // 2. Real-Time Latency Monitor & Bufferbloat Test
+    fun toggleLiveChartMonitor(enabled: Boolean) {
+        _uiState.update { it.copy(isLiveChartMonitoring = enabled) }
+        liveChartJob?.cancel()
+        if (enabled) {
+            liveChartJob = viewModelScope.launch {
+                while (isActive && _uiState.value.isLiveChartMonitoring) {
+                    val s = _uiState.value
+                    val targetHost = s.dns?.primaryIp?.takeIf { it.isNotBlank() }
+                        ?: TermuxBridge.normalizeHostOrIp(s.targetInput).ifBlank { "8.8.8.8" }
+                    val port = s.transport?.port ?: s.dns?.port ?: 443
+                    val gwIp = s.telemetry.gatewayIp
+                    val sample = latencyMonitorEngine.probeSample(
+                        index = nextLiveSampleIndex++,
+                        targetHost = targetHost,
+                        targetPort = port,
+                        gatewayIp = gwIp
+                    )
+                    _uiState.update { curr ->
+                        curr.copy(
+                            liveLatencySamples = (curr.liveLatencySamples + sample).takeLast(36)
+                        )
+                    }
+                    delay(1200L)
+                }
+            }
+        }
+    }
+
+    fun clearLiveChartSamples() {
+        nextLiveSampleIndex = 1
+        _uiState.update { it.copy(liveLatencySamples = emptyList()) }
+    }
+
+    fun runBufferbloatTest() {
+        if (_uiState.value.isRunningBufferbloat) return
+        bufferbloatJob?.cancel()
+        val s = _uiState.value
+        val host = s.dns?.host?.takeIf { it.isNotBlank() }
+            ?: TermuxBridge.normalizeHostOrIp(s.targetInput).ifBlank { "1.1.1.1" }
+        val port = s.transport?.port ?: s.dns?.port ?: 443
+        _uiState.update {
+            it.copy(
+                isRunningBufferbloat = true,
+                bufferbloatProgress = 5,
+                bufferbloatStatus = "Iniciando teste de Bufferbloat..."
+            )
+        }
+        bufferbloatJob = viewModelScope.launch {
+            try {
+                val report = latencyMonitorEngine.runBufferbloatTest(host, port) { pct, msg ->
+                    _uiState.update {
+                        it.copy(
+                            bufferbloatProgress = pct,
+                            bufferbloatStatus = msg
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isRunningBufferbloat = false,
+                        bufferbloatProgress = 100,
+                        bufferbloatStatus = "Teste concluído: Nota ${report.grade.code}",
+                        bufferbloatReport = report
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isRunningBufferbloat = false,
+                        bufferbloatStatus = "Erro no teste: ${e.message ?: "falha de rede"}"
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. Advanced DNS Records (DoH) & IPv6 Dual-Stack Audit
+    fun runAdvancedDnsAudit(overrideTarget: String? = null) {
+        if (_uiState.value.isRunningAdvancedDns) return
+        advancedDnsJob?.cancel()
+        val rawTarget = overrideTarget?.takeIf { it.isNotBlank() } ?: _uiState.value.targetInput
+        val port = _uiState.value.transport?.port ?: _uiState.value.dns?.port ?: 443
+        _uiState.update { it.copy(isRunningAdvancedDns = true) }
+        advancedDnsJob = viewModelScope.launch {
+            try {
+                val report = advancedDnsEngine.runAudit(rawTarget, port)
+                _uiState.update {
+                    it.copy(
+                        isRunningAdvancedDns = false,
+                        advancedDnsReport = report
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isRunningAdvancedDns = false) }
+            }
+        }
+    }
+}

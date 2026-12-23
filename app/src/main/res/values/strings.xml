@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">RotaNet 3D</string>
+    <string name="app_subtitle">Laboratório Interativo de Redes</string>
+    <string name="input_hint">Digite um IP ou URL (ex: 8.8.8.8 ou https://google.com)</string>
+    <string name="btn_trace">Rastrear</string>
+    <string name="btn_stop">Parar</string>
+    <string name="tab_packet_tracer">Packet Tracer</string>
+    <string name="tab_map_2d">Mapa 2D</string>
+    <string name="tab_globe_3d">Globo 3D</string>
+    <string name="tab_packet_journey">Jornada do Pacote</string>
+    <string name="tab_protocols">Protocolos &amp; Aula</string>
+    <string name="perm_title">Permissões para Rastreamento Completo</string>
+    <string name="perm_desc">Para mostrar aos alunos o ponto exato de origem do pacote na topologia e no mapa e os dados da interface de rede (Wi-Fi/Dados), o app solicita permissão de Localização aproximada/precisa.</string>
+    <string name="perm_grant">Permitir Localização</string>
+    <string name="perm_fallback">Usar Localização por IP</string>
+    <string name="perm_granted_badge">GPS / Localização Ativa</string>
+    <string name="perm_ip_badge">Origem via IP Público</string>
+</resources>
