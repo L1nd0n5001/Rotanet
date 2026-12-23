@@ -24,10 +24,12 @@ import java.util.concurrent.TimeUnit
 
 class AdvancedDnsDualStackEngine {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun runAudit(rawTarget: String, probePort: Int = 443): AdvancedDnsDualStackReport = withContext(Dispatchers.IO) {
         val domain = TermuxBridge.normalizeHostOrIp(rawTarget)

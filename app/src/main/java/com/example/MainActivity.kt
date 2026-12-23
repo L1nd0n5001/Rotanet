@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.AppThemeMode
 import com.example.network.TermuxBridge
 import com.example.network.TermuxBridgeBus
 import com.example.ui.components.RotanetIntroOverlay
@@ -40,27 +41,36 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            val state = viewModel.uiState.collectAsStateWithLifecycle()
-            // 0 = Intro animation, 1 = Interactive Presentation, 2 = Main App
+            // 0 = Intro animation (draws immediately without touching ViewModel/DB)
+            // 1 = Interactive Presentation (warms up ViewModel + MainScreen smoothly)
+            // 2 = Main App
             var launchStage by rememberSaveable { mutableIntStateOf(if (launchedFromBridge) 2 else 0) }
-            RotaNetTheme(themeMode = state.value.appPreferences.themeMode) {
+            val themeMode = if (launchStage >= 1) {
+                viewModel.uiState.collectAsStateWithLifecycle().value.appPreferences.themeMode
+            } else {
+                AppThemeMode.DARK
+            }
+
+            RotaNetTheme(themeMode = themeMode) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    MainScreen(viewModel = viewModel)
+                    if (launchStage >= 1) {
+                        MainScreen(viewModel = viewModel)
+                    }
                     AnimatedVisibility(
                         visible = launchStage == 1,
-                        enter = fadeIn(animationSpec = tween(360)),
-                        exit = fadeOut(animationSpec = tween(380)) + scaleOut(
-                            targetScale = 1.04f,
-                            animationSpec = tween(380)
+                        enter = fadeIn(animationSpec = tween(220)),
+                        exit = fadeOut(animationSpec = tween(240)) + scaleOut(
+                            targetScale = 1.03f,
+                            animationSpec = tween(240)
                         )
                     ) {
                         RotanetPresentationOverlay(onOpenApp = { launchStage = 2 })
                     }
                     AnimatedVisibility(
                         visible = launchStage == 0,
-                        exit = fadeOut(animationSpec = tween(420)) + scaleOut(
-                            targetScale = 1.06f,
-                            animationSpec = tween(420)
+                        exit = fadeOut(animationSpec = tween(220)) + scaleOut(
+                            targetScale = 1.04f,
+                            animationSpec = tween(220)
                         )
                     ) {
                         RotanetIntroOverlay(onFinished = { launchStage = 1 })

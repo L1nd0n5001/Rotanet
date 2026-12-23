@@ -55,11 +55,13 @@ sealed class TraceEvent {
 
 class NetworkTracerEngine(private val context: Context) {
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     private val geoCache = ConcurrentHashMap<String, GeoPoint>()
     private val ptrCache = ConcurrentHashMap<String, String>()
@@ -79,7 +81,7 @@ class NetworkTracerEngine(private val context: Context) {
         IxpHub("Equinix Singapore (SG)", "202.160.242.1", GeoPoint(1.3521, 103.8198, "Singapura", "SG", "Singapura", "SG", "SGIX", "AS45192"))
     )
 
-    fun readDeviceTelemetry(): DeviceTelemetry {
+    fun readDeviceTelemetry(probeGatewayHttp: Boolean = false): DeviceTelemetry {
         val hasCoarse = ContextCompat.checkSelfPermission(
             context, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -90,7 +92,7 @@ class NetworkTracerEngine(private val context: Context) {
 
         val connType = detectConnectionType()
         val (localIp, netIfFromIp) = detectLocalIpv4AndInterface()
-        val netDetails = readActiveNetworkDetails(netIfFromIp, permGranted)
+        val netDetails = readActiveNetworkDetails(netIfFromIp, permGranted, probeGatewayHttp)
         val (realName, deviceId) = readRealAndroidDeviceIdentity(netDetails.interfaceName)
         val gpsLoc = if (permGranted) getLastKnownLocationSafe() else null
 
@@ -133,7 +135,7 @@ class NetworkTracerEngine(private val context: Context) {
         }
 
         emit(TraceEvent.PhaseChanged(TracePhase.TELEMETRY))
-        var telemetry = readDeviceTelemetry()
+        var telemetry = readDeviceTelemetry(probeGatewayHttp = true)
         val publicOriginInfo = fetchIpGeolocation(null)
         val publicIp = publicOriginInfo?.first ?: telemetry.localIp
         val ipGeo = publicOriginInfo?.second
@@ -1103,7 +1105,11 @@ class NetworkTracerEngine(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun readActiveNetworkDetails(fallbackInterface: String, locationGranted: Boolean): ActiveNetworkDetails {
+    private fun readActiveNetworkDetails(
+        fallbackInterface: String,
+        locationGranted: Boolean,
+        probeGatewayHttp: Boolean = false
+    ): ActiveNetworkDetails {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val activeNet = cm?.activeNetwork
         val linkProps = activeNet?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
@@ -1153,9 +1159,9 @@ class NetworkTracerEngine(private val context: Context) {
 
         val vendor = bssid.takeIf { it.isNotBlank() }?.let { lookupRouterVendorFromMac(it) }
         val probedModel = if (gatewayIp.isNotBlank()) {
-            gatewayModelCache[gatewayIp] ?: probeGatewayModelName(gatewayIp)?.also {
-                gatewayModelCache[gatewayIp] = it
-            }
+            gatewayModelCache[gatewayIp] ?: if (probeGatewayHttp) {
+                probeGatewayModelName(gatewayIp)?.also { gatewayModelCache[gatewayIp] = it }
+            } else null
         } else null
         val gatewayName = when {
             !probedModel.isNullOrBlank() && vendor != null && !probedModel.contains(vendor, ignoreCase = true) ->

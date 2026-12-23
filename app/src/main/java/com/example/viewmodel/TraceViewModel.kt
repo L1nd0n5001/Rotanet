@@ -58,20 +58,21 @@ import kotlinx.coroutines.withContext
 
 class TraceViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val engine = NetworkTracerEngine(application.applicationContext)
-    private val securityEngine = SecurityAuditEngine(application.applicationContext)
-    private val terminalEngine = LinuxTerminalEngine(application.applicationContext)
-    private val wifiEngine = WifiAnalyzerEngine(application.applicationContext)
-    private val latencyMonitorEngine = LiveLatencyMonitorEngine()
-    private val advancedDnsEngine = AdvancedDnsDualStackEngine()
-    private val db = AppDatabase.getInstance(application.applicationContext)
-    private val historyRepository = TraceHistoryRepository(db.traceHistoryDao())
-    private val securityOccurrenceRepository = SecurityOccurrenceRepository(db.securityOccurrenceDao())
-    private val savedReportRepository = SavedReportRepository(db.savedReportDao())
-    private val preferencesRepository = PreferencesRepository(application.applicationContext)
-    private val netToolsEngine = NetToolsEngine(application.applicationContext)
-    private val reportExportEngine = ReportExportEngine(application.applicationContext)
-    val tileManager = MapTileManager()
+    private val appContext = application.applicationContext
+    private val engine by lazy { NetworkTracerEngine(appContext) }
+    private val securityEngine by lazy { SecurityAuditEngine(appContext) }
+    private val terminalEngine by lazy { LinuxTerminalEngine(appContext) }
+    private val wifiEngine by lazy { WifiAnalyzerEngine(appContext) }
+    private val latencyMonitorEngine by lazy { LiveLatencyMonitorEngine() }
+    private val advancedDnsEngine by lazy { AdvancedDnsDualStackEngine() }
+    private val db by lazy { AppDatabase.getInstance(appContext) }
+    private val historyRepository by lazy { TraceHistoryRepository(db.traceHistoryDao()) }
+    private val securityOccurrenceRepository by lazy { SecurityOccurrenceRepository(db.securityOccurrenceDao()) }
+    private val savedReportRepository by lazy { SavedReportRepository(db.savedReportDao()) }
+    private val preferencesRepository by lazy { PreferencesRepository(appContext) }
+    private val netToolsEngine by lazy { NetToolsEngine(appContext) }
+    private val reportExportEngine by lazy { ReportExportEngine(appContext) }
+    val tileManager by lazy { MapTileManager() }
 
     val presets = listOf(
         PresetTarget("Google DNS", "8.8.8.8", "IP"),
@@ -98,29 +99,42 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
     private var nextLiveSampleIndex = 1
 
     init {
-        refreshTelemetry()
-        initTerminalEnvironment()
         observeTermuxBridgeEvents()
-        observeTraceHistory()
-        observePreferencesAndStores()
-        calculateSubnetAndIpv6()
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(150L)
+            refreshTelemetry()
+            calculateSubnetAndIpv6()
+            observePreferencesAndStores()
+            observeTraceHistory()
+            initTerminalEnvironment()
+        }
         startPacketAnimationLoop()
     }
 
     private fun startPacketAnimationLoop() {
         viewModelScope.launch {
             while (isActive) {
-                delay(16L)
                 val state = _uiState.value
-                if (!state.isPlayingPacket) continue
+                val animatingPdu = (state.activeTab == VisualizationTab.PACKET_TRACER || state.activeTab == VisualizationTab.SIMULATION) &&
+                    state.isSimulationMode && state.isPlayingPacket && state.filteredPduEvents.isNotEmpty()
+                val animatingRoute = state.isPlayingPacket && state.filteredHops.size >= 2
 
-                if ((state.activeTab == VisualizationTab.PACKET_TRACER || state.activeTab == VisualizationTab.SIMULATION) && state.isSimulationMode) {
-                    val pduEvents = state.filteredPduEvents
+                if (!animatingPdu && !animatingRoute) {
+                    delay(260L)
+                    continue
+                }
+
+                delay(16L)
+                val fresh = _uiState.value
+                if (!fresh.isPlayingPacket) continue
+
+                if ((fresh.activeTab == VisualizationTab.PACKET_TRACER || fresh.activeTab == VisualizationTab.SIMULATION) && fresh.isSimulationMode) {
+                    val pduEvents = fresh.filteredPduEvents
                     if (pduEvents.isNotEmpty()) {
-                        val step = 0.012f * state.playbackSpeed
-                        val nextProgress = state.packetProgress + step
+                        val step = 0.012f * fresh.playbackSpeed
+                        val nextProgress = fresh.packetProgress + step
                         if (nextProgress >= 1f) {
-                            val nextIdx = (state.activePduEventIndex + 1) % pduEvents.size
+                            val nextIdx = (fresh.activePduEventIndex + 1) % pduEvents.size
                             _uiState.update {
                                 it.copy(
                                     packetProgress = 0f,
@@ -131,9 +145,9 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(packetProgress = nextProgress) }
                         }
                     }
-                } else if (state.filteredHops.size >= 2) {
-                    val step = 0.0038f * state.playbackSpeed
-                    val next = (state.packetProgress + step).let { if (it >= 1f) 0f else it }
+                } else if (fresh.filteredHops.size >= 2) {
+                    val step = 0.0038f * fresh.playbackSpeed
+                    val next = (fresh.packetProgress + step).let { if (it >= 1f) 0f else it }
                     _uiState.update { it.copy(packetProgress = next) }
                 }
             }
@@ -177,18 +191,33 @@ class TraceViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshTelemetry() {
-        val telemetry = engine.readDeviceTelemetry()
-        _uiState.update { current ->
-            val autoName = if (!current.hasCustomDeviceName && telemetry.realDeviceName.isNotBlank()) {
-                telemetry.realDeviceName
-            } else {
-                current.deviceDisplayName
+        viewModelScope.launch {
+            val fastTelemetry = withContext(Dispatchers.IO) {
+                engine.readDeviceTelemetry(probeGatewayHttp = false)
             }
-            current.copy(
-                telemetry = telemetry,
-                deviceDisplayName = autoName,
-                showPermissionBanner = !telemetry.locationPermissionGranted && current.showPermissionBanner
-            )
+            _uiState.update { current ->
+                val autoName = if (!current.hasCustomDeviceName && fastTelemetry.realDeviceName.isNotBlank()) {
+                    fastTelemetry.realDeviceName
+                } else {
+                    current.deviceDisplayName
+                }
+                rebuildSimulationEvents(
+                    current.copy(
+                        telemetry = fastTelemetry,
+                        deviceDisplayName = autoName,
+                        showPermissionBanner = !fastTelemetry.locationPermissionGranted && current.showPermissionBanner
+                    )
+                )
+            }
+            // Optional gateway model enrichment strictly in background
+            val enrichedTelemetry = withContext(Dispatchers.IO) {
+                engine.readDeviceTelemetry(probeGatewayHttp = true)
+            }
+            if (enrichedTelemetry.gatewayDeviceName != fastTelemetry.gatewayDeviceName) {
+                _uiState.update { current ->
+                    rebuildSimulationEvents(current.copy(telemetry = enrichedTelemetry))
+                }
+            }
         }
     }
 

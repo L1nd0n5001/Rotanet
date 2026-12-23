@@ -46,11 +46,13 @@ data class TerminalExecutionSummary(
 class LinuxTerminalEngine(private val context: Context) {
 
     private val rootFsDir: File by lazy { File(context.filesDir, "linux_rootfs") }
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     val hostLabel: String by lazy {
         Build.MODEL.orEmpty()

@@ -42,11 +42,13 @@ import kotlin.math.abs
 
 class SecurityAuditEngine(private val context: Context) {
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     data class ArpCheckResult(
         val readable: Boolean,

@@ -39,11 +39,13 @@ import kotlin.math.abs
 
 class NetToolsEngine(private val context: Context) {
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     suspend fun runWhoisRdap(rawQuery: String): WhoisRdapResult = withContext(Dispatchers.IO) {
         val query = TermuxBridge.normalizeHostOrIp(rawQuery).trim()

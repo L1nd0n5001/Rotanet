@@ -18,10 +18,12 @@ import java.util.concurrent.TimeUnit
 
 class MapTileManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val cache = LruCache<String, ImageBitmap>(96)
     private val inFlight = Collections.synchronizedSet(mutableSetOf<String>())

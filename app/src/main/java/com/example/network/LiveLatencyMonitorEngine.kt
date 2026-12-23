@@ -23,11 +23,13 @@ import kotlin.math.abs
 
 class LiveLatencyMonitorEngine {
 
-    private val loadClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val loadClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     suspend fun probeSample(
         index: Int,

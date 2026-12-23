@@ -71,7 +71,6 @@ import com.example.ui.theme.MidnightSurface
 import com.example.ui.theme.MutedSteel
 import kotlinx.coroutines.delay
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 
@@ -87,7 +86,7 @@ private data class FallingRouterSpec(
     val hexTag: String
 )
 
-private const val INTRO_DURATION_MS = 3200L
+private const val INTRO_DURATION_MS = 1200L
 
 @Composable
 fun RotanetIntroOverlay(
@@ -96,12 +95,12 @@ fun RotanetIntroOverlay(
 ) {
     val routers = remember {
         val accents = listOf(CyberCyan, EmeraldLive, CyberCyan, AmberPacket, EmeraldLive, ElectricCoral)
-        List(18) { idx ->
+        List(12) { idx ->
             val seed = idx + 1
             val xFrac = (((seed * 37) % 88) + 6) / 100f
             val startOff = ((seed * 23) % 100) / 100f
-            val speed = 0.24f + ((seed * 17) % 28) / 100f
-            val scale = 0.68f + ((seed * 13) % 52) / 100f
+            val speed = 0.28f + ((seed * 17) % 28) / 100f
+            val scale = 0.72f + ((seed * 13) % 48) / 100f
             val tilt = (((seed * 29) % 44) - 22).toFloat()
             val spin = if (idx % 2 == 0) 24f else -24f
             FallingRouterSpec(
@@ -151,16 +150,40 @@ fun RotanetIntroOverlay(
             color = EmeraldLive
         )
     }
+    val cachedTagLayouts = remember(routers, textMeasurer, scanLabelStyle) {
+        buildMap {
+            put(
+                "SCAN",
+                textMeasurer.measure(
+                    text = "SCAN::0xFF",
+                    style = scanLabelStyle.copy(color = CyberCyan),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            )
+            routers.forEach { spec ->
+                put(
+                    spec.hexTag,
+                    textMeasurer.measure(
+                        text = "LOCK::${spec.hexTag}",
+                        style = scanLabelStyle.copy(color = EmeraldLive),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                )
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
-        logoAlpha.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+        logoAlpha.animateTo(1f, tween(340, easing = FastOutSlowInEasing))
     }
     LaunchedEffect(Unit) {
-        logoScale.animateTo(1f, tween(650, easing = FastOutSlowInEasing))
+        logoScale.animateTo(1f, tween(420, easing = FastOutSlowInEasing))
     }
     LaunchedEffect(Unit) {
         timeline.animateTo(1f, tween(INTRO_DURATION_MS.toInt(), easing = LinearEasing))
-        delay(120L)
+        delay(60L)
         onFinished()
     }
 
@@ -270,16 +293,8 @@ fun RotanetIntroOverlay(
                 locked = lockedHex != "SCAN"
             )
 
-            // Safe pre-measured hacker tag right under the magnifier
-            val tagText = if (lockedHex != "SCAN") "LOCK::$lockedHex" else "SCAN::0xFF"
-            val tagLayout = textMeasurer.measure(
-                text = tagText,
-                style = scanLabelStyle.copy(
-                    color = if (lockedHex != "SCAN") EmeraldLive else CyberCyan
-                ),
-                maxLines = 1,
-                softWrap = false
-            )
+            // Pre-measured hacker tag right under the magnifier (zero per-frame text layout)
+            val tagLayout = cachedTagLayouts[lockedHex] ?: cachedTagLayouts.getValue("SCAN")
             val tagX = (lensCenter.x - tagLayout.size.width / 2f).coerceIn(8.dp.toPx(), w - tagLayout.size.width - 8.dp.toPx())
             val tagY = (lensCenter.y + lensRadius + 8.dp.toPx()).coerceIn(8.dp.toPx(), h - tagLayout.size.height - 8.dp.toPx())
             drawRoundRect(
